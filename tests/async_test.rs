@@ -319,6 +319,113 @@ mod asyncs {
         ));
     }
 
+    #[tokio::test]
+    async fn recv_many_limit_zero() {
+        let (_s, mut r) = new::<u64>(Some(4));
+        let mut buf = vec![1, 2];
+        assert_eq!(r.recv_many(&mut buf, 0).await, 0);
+        assert_eq!(buf, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn recv_many_from_queue() {
+        let (s, mut r) = new(Some(8));
+        for i in 0..5 {
+            s.send(i).await.unwrap();
+        }
+        let mut buf = Vec::new();
+        assert_eq!(r.recv_many(&mut buf, 3).await, 3);
+        assert_eq!(buf, vec![0, 1, 2]);
+        assert_eq!(r.recv_many(&mut buf, 10).await, 2);
+        assert_eq!(buf, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn recv_many_waits_then_batches() {
+        let (s, mut r) = new(Some(16));
+        let h = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            for i in 0..7 {
+                s.send(i).await.unwrap();
+            }
+        });
+        let mut buf = Vec::new();
+        let n = r.recv_many(&mut buf, 4).await;
+        println!("{n}");
+        assert!(n >= 1 && n <= 4);
+        assert_eq!(buf.len(), n);
+        while buf.len() < 7 {
+            let n = r.recv_many(&mut buf, 4).await;
+            assert!(n > 0);
+        }
+        assert_eq!(buf, (0..7).collect::<Vec<_>>());
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recv_many_closed_returns_zero() {
+        let (s, mut r) = new::<u64>(Some(4));
+        drop(s);
+        let mut buf = Vec::new();
+        assert_eq!(r.recv_many(&mut buf, 8).await, 0);
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recv_many_drains_then_zero_on_close() {
+        let (s, mut r) = new(Some(4));
+        s.send(10).await.unwrap();
+        s.send(20).await.unwrap();
+        drop(s);
+        let mut buf = Vec::new();
+        assert_eq!(r.recv_many(&mut buf, 8).await, 2);
+        assert_eq!(buf, vec![10, 20]);
+        assert_eq!(r.recv_many(&mut buf, 8).await, 0);
+    }
+
+    #[tokio::test]
+    async fn recv_many_zero_capacity() {
+        let (s, mut r) = new(Some(0));
+        let h = tokio::spawn(async move {
+            for i in 0..5 {
+                s.send(i).await.unwrap();
+            }
+        });
+        let mut buf = Vec::new();
+        while buf.len() < 5 {
+            let n = r.recv_many(&mut buf, 2).await;
+            assert!(n > 0 && n <= 2);
+        }
+        assert_eq!(buf, (0..5).collect::<Vec<_>>());
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recv_many_backfills_waiting_senders() {
+        let (s, mut r) = new(Some(2));
+        s.send(1).await.unwrap();
+        s.send(2).await.unwrap();
+        let s2 = s.clone();
+        let h1 = tokio::spawn(async move {
+            s.send(3).await.unwrap();
+        });
+        let h2 = tokio::spawn(async move {
+            s2.send(4).await.unwrap();
+        });
+        // Give senders time to block on the full channel.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let mut buf = Vec::new();
+        assert_eq!(r.recv_many(&mut buf, 2).await, 2);
+        assert_eq!(buf, vec![1, 2]);
+        // Waiting senders should have been accepted into the queue.
+        assert_eq!(r.recv_many(&mut buf, 2).await, 2);
+        assert_eq!(buf, vec![1, 2, 3, 4]);
+        h1.await.unwrap();
+        h2.await.unwrap();
+    }
+
     // Drop tests
     #[tokio::test]
     async fn recv_abort_test() {

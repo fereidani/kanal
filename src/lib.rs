@@ -1661,6 +1661,58 @@ impl<T> AsyncReceiver<T> {
     ) -> DrainIntoFuture<'a, 'b, T> {
         DrainIntoFuture::new_ref(&self.internal, vec)
     }
+
+    /// Receives the next values for this receiver and extends `buffer`.
+    ///
+    /// This method extends `buffer` by no more than a fixed number of values
+    /// as specified by `limit`. If `limit` is zero, the function immediately
+    /// returns `0`. The return value is the number of values added to
+    /// `buffer`.
+    ///
+    /// For `limit > 0`, if there are no messages in the channel’s queue, but
+    /// the channel has not yet been closed, this method will sleep until a
+    /// message is sent or the channel is closed.
+    ///
+    /// For non-zero values of `limit`, this method will never return `0`
+    /// unless the channel has been closed and there are no remaining messages
+    /// in the channel’s queue. This indicates that no further values can ever
+    /// be received from this receiver. The channel is closed when all senders
+    /// have been dropped, or when [`close`](Self::close) is called.
+    ///
+    /// The capacity of `buffer` is increased as needed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// # use tokio::spawn as co;
+    /// let (s, mut r) = kanal::bounded_async(16);
+    /// co(async move {
+    ///     for i in 0..10 {
+    ///         s.send(i).await.unwrap();
+    ///     }
+    /// });
+    /// let mut buf = Vec::new();
+    /// let mut total = 0;
+    /// while total < 10 {
+    ///     let n = r.recv_many(&mut buf, 4).await;
+    ///     if n == 0 {
+    ///         break;
+    ///     }
+    ///     total += n;
+    /// }
+    /// assert_eq!(buf, (0..10).collect::<Vec<_>>());
+    /// # });
+    /// ```
+    #[inline(always)]
+    pub fn recv_many<'a, 'b>(
+        &'a mut self,
+        buffer: &'b mut Vec<T>,
+        limit: usize,
+    ) -> RecvManyFuture<'a, 'b, T> {
+        RecvManyFuture::new(&self.internal, buffer, limit)
+    }
+
     shared_recv_impl!();
     /// Returns sync cloned version of the receiver.
     ///

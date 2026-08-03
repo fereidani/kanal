@@ -1,6 +1,7 @@
 use core::{
     cell::UnsafeCell, fmt::Debug, marker::PhantomPinned, pin::Pin, task::Poll,
 };
+use std::collections::VecDeque;
 
 use branches::unlikely;
 use futures_core::{FusedStream, Future, Stream};
@@ -670,6 +671,275 @@ impl<T> Future for DrainIntoFuture<'_, '_, T> {
                 mark_branch_unlikely();
                 this.sig.set_state_relaxed(FutureState::Done);
                 Poll::Ready(Err(ReceiveError()))
+            }
+            FutureState::Done => {
+                mark_branch_unlikely();
+                panic!("polled after result is already returned")
+            }
+        }
+    }
+}
+
+/// Future returned by [`AsyncReceiver::recv_many`].
+///
+/// Receives up to `limit` values into the provided buffer, waiting
+/// asynchronously for the first message when the channel is empty but still
+/// open. Resolves to the number of values appended to the buffer.
+#[must_use = "futures do nothing unless you .await or poll them"]
+pub struct RecvManyFuture<'a, 'b, T> {
+    internal: &'a Internal<T>,
+    sig: AsyncSignal<T>,
+    buffer: &'b mut Vec<T>,
+    limit: usize,
+    _pinned: PhantomPinned,
+}
+
+impl<T> Debug for RecvManyFuture<'_, '_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "RecvManyFuture {{ .. }}")
+    }
+}
+
+impl<'a, 'b, T> RecvManyFuture<'a, 'b, T> {
+    #[inline(always)]
+    pub(crate) fn new(
+        internal: &'a Internal<T>,
+        buffer: &'b mut Vec<T>,
+        limit: usize,
+    ) -> Self {
+        Self {
+            internal,
+            sig: AsyncSignal::new_recv(),
+            buffer,
+            limit,
+            _pinned: PhantomPinned,
+        }
+    }
+
+    /// Takes up to `limit` already-available messages (buffered queue first,
+    /// then waiting senders) into `buffer`. After freeing queue capacity,
+    /// remaining waitlist senders are backfilled into the queue so they are
+    /// not left blocked. Completes detached senders after releasing the lock.
+    #[inline(always)]
+    fn recv_available_up_to(&mut self, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let cap = self.internal.capacity();
+        let mut internal = acquire_internal(self.internal);
+
+        let from_q = limit.min(internal.queue.len());
+        if from_q > 0 {
+            self.buffer.reserve(limit);
+            self.buffer.extend(internal.queue.drain(..from_q));
+        }
+
+        // Prefer filling the caller's buffer from waitlist senders before
+        // backfilling the channel queue (order matters for take_sends_n /
+        // next_send interaction with recv_blocking).
+        let remaining = limit - from_q;
+        let senders = if remaining > 0 {
+            internal.take_sends_n(remaining)
+        } else {
+            VecDeque::new()
+        };
+
+        // Backfill free capacity so waiting senders are not stranded after
+        // we drained part of a full queue.
+        let mut notifies = Vec::new();
+        if cap > 0 {
+            while internal.queue.len() < cap {
+                match internal.next_send() {
+                    Some(p) => {
+                        // SAFETY: signal was detached from the waitlist; this
+                        // side completes it exactly once.
+                        let (data, notify) = unsafe { p.recv_deferred() };
+                        internal.queue.push_back(data);
+                        notifies.push(notify);
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        let n_senders = senders.len();
+        drop(internal);
+
+        for notify in notifies {
+            notify.notify();
+        }
+        if from_q == 0 && n_senders > 0 {
+            self.buffer.reserve(n_senders);
+        }
+        for p in senders {
+            // SAFETY: it's safe to receive from owned signal once
+            unsafe { self.buffer.push(p.recv()) }
+        }
+        from_q + n_senders
+    }
+}
+
+impl<T> Drop for RecvManyFuture<'_, '_, T> {
+    fn drop(&mut self) {
+        let state = self.sig.state();
+        if unlikely(!state.is_done()) {
+            if state.is_pending()
+                && acquire_internal(self.internal)
+                    .cancel_recv_signal(self.sig.as_tagged_ptr())
+            {
+                return;
+            }
+            // Sender already committed a value; preserve it in the buffer.
+            if !state.is_unregistered() && self.sig.blocking_wait() {
+                // SAFETY: the sender wrote the data and this future is its
+                // only owner.
+                self.buffer.push(unsafe { self.sig.assume_init() });
+            }
+        }
+    }
+}
+
+impl<T> Future for RecvManyFuture<'_, '_, T> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> Poll<Self::Output> {
+        let this = unsafe { self.get_unchecked_mut() };
+
+        match this.sig.state() {
+            FutureState::Unregistered => {
+                if this.limit == 0 {
+                    this.sig.set_state_relaxed(FutureState::Done);
+                    return Poll::Ready(0);
+                }
+
+                let cap = this.internal.capacity();
+                let mut internal = acquire_internal(this.internal);
+                if unlikely(internal.recv_count == 0) {
+                    drop(internal);
+                    this.sig.set_state_relaxed(FutureState::Done);
+                    return Poll::Ready(0);
+                }
+
+                let from_q = this.limit.min(internal.queue.len());
+                if from_q > 0 {
+                    this.buffer.reserve(this.limit);
+                    this.buffer.extend(internal.queue.drain(..from_q));
+                }
+
+                let remaining = this.limit - from_q;
+                let senders = if remaining > 0 {
+                    internal.take_sends_n(remaining)
+                } else {
+                    VecDeque::new()
+                };
+
+                // Backfill free queue slots from any remaining waitlist
+                // senders (only when we did not already take them above).
+                let mut notifies = Vec::new();
+                if cap > 0 {
+                    while internal.queue.len() < cap {
+                        match internal.next_send() {
+                            Some(p) => {
+                                // SAFETY: signal detached from waitlist.
+                                let (data, notify) =
+                                    unsafe { p.recv_deferred() };
+                                internal.queue.push_back(data);
+                                notifies.push(notify);
+                            }
+                            None => break,
+                        }
+                    }
+                }
+
+                let n_senders = senders.len();
+                let available = from_q + n_senders;
+                if available > 0 {
+                    drop(internal);
+                    this.sig.set_state_relaxed(FutureState::Done);
+                    for notify in notifies {
+                        notify.notify();
+                    }
+                    if from_q == 0 {
+                        this.buffer.reserve(n_senders);
+                    }
+                    for p in senders {
+                        // SAFETY: it's safe to receive from owned signal once
+                        unsafe { this.buffer.push(p.recv()) }
+                    }
+                    return Poll::Ready(available);
+                }
+
+                if unlikely(internal.send_count == 0) {
+                    drop(internal);
+                    this.sig.set_state_relaxed(FutureState::Done);
+                    return Poll::Ready(0);
+                }
+
+                this.sig.set_state(FutureState::Pending);
+                // SAFETY: waker is NOOP and not shared yet, it is safe to
+                // init it here
+                unsafe {
+                    this.sig.update_waker(cx.waker());
+                }
+                // take_sends_n observed an empty waitlist and flipped it to
+                // the receive side, so pushing a receive signal here upholds
+                // the waitlist invariant.
+                internal.push_signal(this.sig.dynamic_ptr());
+                drop(internal);
+                Poll::Pending
+            }
+            FutureState::Success => {
+                // One message was delivered directly into the signal.
+                // SAFETY: data is received and safe to read
+                this.buffer.push(unsafe { this.sig.assume_init() });
+                let extra =
+                    this.recv_available_up_to(this.limit.saturating_sub(1));
+                this.sig.set_state_relaxed(FutureState::Done);
+                Poll::Ready(1 + extra)
+            }
+            FutureState::Pending => {
+                let waker = cx.waker();
+                // SAFETY: signal waker is valid as we inited it in future
+                // pending state
+                if unsafe { !this.sig.will_wake(waker) } {
+                    let internal = acquire_internal(this.internal);
+                    if internal.recv_signal_exists(this.sig.as_tagged_ptr()) {
+                        // SAFETY: signal is not shared with other thread yet
+                        unsafe {
+                            this.sig.update_waker(waker);
+                        }
+                        drop(internal);
+                        Poll::Pending
+                    } else {
+                        drop(internal);
+                        // Sender committed to deliver or terminate; wait
+                        // synchronously. Do not set Done before waiting.
+                        let delivered = this.sig.blocking_wait();
+                        if delivered {
+                            // SAFETY: the sender wrote the data
+                            this.buffer.push(unsafe { this.sig.assume_init() });
+                            let extra = this.recv_available_up_to(
+                                this.limit.saturating_sub(1),
+                            );
+                            this.sig.set_state_relaxed(FutureState::Done);
+                            Poll::Ready(1 + extra)
+                        } else {
+                            this.sig.set_state_relaxed(FutureState::Done);
+                            Poll::Ready(0)
+                        }
+                    }
+                } else {
+                    Poll::Pending
+                }
+            }
+            FutureState::Failure => {
+                mark_branch_unlikely();
+                this.sig.set_state_relaxed(FutureState::Done);
+                Poll::Ready(0)
             }
             FutureState::Done => {
                 mark_branch_unlikely();
