@@ -159,7 +159,7 @@ impl<T> Future for SendFuture<'_, T> {
                 if cap > 0 && internal.queue.len() < cap {
                     this.sig.set_state_relaxed(FutureState::Done);
                     // SAFETY: data is inited and available from constructor
-                    internal.queue.push_back(unsafe { this.sig.assume_init() });
+                    internal.enqueue(unsafe { this.sig.assume_init() }, cap);
                     drop(internal);
                     return Poll::Ready(Ok(()));
                 }
@@ -282,10 +282,11 @@ impl<T> Drop for ReceiveFuture<'_, T> {
                 // select! race). The sender already observed a successful
                 // delivery, so the message must survive: hand it to the next
                 // waiting receiver if one exists, otherwise re-queue it at
-                // the front of the channel queue. The re-queue may
-                // transiently hold one message above the channel capacity
-                // (even for rendezvous channels); every receive path drains
-                // the queue first, preserving FIFO order.
+                // the front of the channel queue. The re-queue may hold one
+                // message above the channel capacity (even for rendezvous
+                // channels); every receive path drains the queue first,
+                // preserving FIFO order.
+                let cap = self.internal.capacity();
                 let mut internal = acquire_internal(self.internal);
                 if unlikely(internal.recv_count == 0) {
                     // The channel was closed after the delivery: no receive
@@ -307,8 +308,7 @@ impl<T> Drop for ReceiveFuture<'_, T> {
                     // SAFETY: the message was delivered into this future and
                     // never moved out
                     internal
-                        .queue
-                        .push_front(unsafe { self.sig.assume_init() });
+                        .requeue_front(unsafe { self.sig.assume_init() }, cap);
                 }
             }
         }
@@ -911,16 +911,7 @@ impl<'a, 'b, T> Future for SendManyFuture<'a, 'b, T> {
             //    capacity).
             // -----------------------------------------------------------------
             if cap > 0 {
-                while internal.queue.len() < cap {
-                    if let Some(v) = this.elements.pop_front() {
-                        internal.queue.push_back(v);
-                    } else {
-                        // All elements have been queued.
-                        drop(internal);
-                        this.finished = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                }
+                internal.enqueue_from(this.elements, cap);
             }
 
             // -----------------------------------------------------------------

@@ -195,6 +195,8 @@ macro_rules! shared_impl {
         }
         /// Returns capacity of channel (not the queue)
         /// for unbounded channels, it will return usize::MAX.
+        /// For channels created with `bounded_lazy` it returns the upper
+        /// bound, not the size of the currently allocated queue.
         ///
         /// # Examples
         ///
@@ -207,6 +209,11 @@ macro_rules! shared_impl {
         /// let (s, r) = kanal::unbounded::<u64>();
         /// assert_eq!(s.capacity(), usize::MAX);
         /// assert_eq!(r.capacity(), usize::MAX);
+        /// ```
+        /// ```
+        /// let (s, r) = kanal::bounded_lazy::<u64>(32, 1_000_000);
+        /// assert_eq!(s.capacity(), 1_000_000);
+        /// assert_eq!(r.capacity(), 1_000_000);
         /// ```
         pub fn capacity(&self) -> usize {
             self.internal.capacity()
@@ -363,7 +370,7 @@ macro_rules! shared_send_impl {
                 return Ok(());
             }
             if cap > 0 && internal.queue.len() < cap {
-                internal.queue.push_back(data);
+                internal.enqueue(data, cap);
                 return Ok(());
             }
             Err(SendTimeoutError::Timeout(data))
@@ -407,7 +414,7 @@ macro_rules! shared_send_impl {
                     return Ok(());
                 }
                 if cap > 0 && internal.queue.len() < cap {
-                    internal.queue.push_back(data);
+                    internal.enqueue(data, cap);
                     return Ok(());
                 }
             }
@@ -721,8 +728,7 @@ impl<T> Sender<T> {
             return Ok(());
         }
         if cap > 0 && internal.queue.len() < cap {
-            // SAFETY: MaybeUninit is acting like a ManuallyDrop
-            internal.queue.push_back(data);
+            internal.enqueue(data, cap);
             return Ok(());
         }
         let mut data = MaybeUninit::new(data);
@@ -833,13 +839,7 @@ impl<T> Sender<T> {
                 continue;
             }
             if cap > 0 {
-                while internal.queue.len() < cap {
-                    if let Some(v) = elements.pop_front() {
-                        internal.queue.push_back(v);
-                    } else {
-                        return Ok(());
-                    }
-                }
+                internal.enqueue_from(elements, cap);
                 if unlikely(elements.is_empty()) {
                     return Ok(());
                 }
@@ -938,9 +938,7 @@ impl<T> Sender<T> {
             return Ok(());
         }
         if cap > 0 && internal.queue.len() < cap {
-            // SAFETY: MaybeUninit is used as a ManuallyDrop, and data in it is
-            // valid.
-            internal.queue.push_back(data);
+            internal.enqueue(data, cap);
             return Ok(());
         }
         let mut data = MaybeUninit::new(data);
@@ -1841,7 +1839,7 @@ impl<T> Clone for AsyncReceiver<T> {
 /// assert_eq!(total, 39600);
 /// ```
 pub fn bounded<T>(size: usize) -> (Sender<T>, Receiver<T>) {
-    let internal = Internal::new(true, size);
+    let internal = Internal::new(size, size);
     (
         Sender {
             internal: internal.clone_unchecked(),
@@ -1875,7 +1873,141 @@ pub fn bounded<T>(size: usize) -> (Sender<T>, Receiver<T>) {
 /// ```
 #[cfg(feature = "async")]
 pub fn bounded_async<T>(size: usize) -> (AsyncSender<T>, AsyncReceiver<T>) {
-    let internal = Internal::new(true, size);
+    let internal = Internal::new(size, size);
+    (
+        AsyncSender {
+            internal: internal.clone_unchecked(),
+        },
+        AsyncReceiver { internal },
+    )
+}
+
+/// Creates a new sync bounded channel that allocates its queue on demand,
+/// and returns [`Sender`] and [`Receiver`] of the channel for type T, you can
+/// get access to async API of [`AsyncSender`] and [`AsyncReceiver`] with
+/// `to_sync`, `as_async` or `clone_sync` based on your requirements, by
+/// calling them on sender or receiver.
+///
+/// The channel keeps the contract of [`bounded`] with a size of `max`: once
+/// `max` messages wait in the queue, `send` waits for room, `try_send` fails
+/// and `send_timeout` waits with a deadline. What changes is when the memory
+/// is paid for. [`bounded`] allocates all of its slots at construction; this
+/// channel opens with room for `initial` messages and doubles its queue
+/// when it runs out of room, the way [`unbounded`] does, without ever
+/// allocating more than `max` slots. A generous upper bound therefore costs
+/// nothing until the traffic arrives: `bounded_lazy(32, 10_000_000)` starts
+/// with 32 slots and stops at ten million messages.
+///
+/// The upper bound is still yours to choose and defend, see
+/// [Unbounded Channels Are Mostly a Mistake](https://fereidani.com/unbounded-channels-are-mostly-a-mistake)
+/// for the reasoning and for ways to pick the number.
+///
+/// # Growth
+///
+/// Like [`unbounded`], the queue grows while the channel lock is held, by
+/// moving the waiting messages into a buffer twice the size, and it does not
+/// shrink afterwards: the memory in use follows the largest backlog the
+/// channel has seen, up to `max` slots. If your backlog regularly reaches
+/// `max`, [`bounded`] gives the same behavior without the growth steps.
+///
+/// # Arguments
+///
+/// * `initial` - count of messages the queue has room for at construction; 0
+///   allocates nothing until the first message has to wait in the queue. Values
+///   greater than `max` are lowered to `max`, which makes the channel identical
+///   to `bounded(max)`.
+/// * `max` - count of messages the queue can hold at most; 0 creates a
+///   rendezvous channel like `bounded(0)`. With `usize::MAX` there is no upper
+///   bound and the channel acts like [`unbounded`].
+///
+/// # Examples
+///
+/// ```
+/// use std::thread::spawn;
+///
+/// // room for 32 messages now, for 100_000 messages at most
+/// let (s, r) = kanal::bounded_lazy(32, 100_000);
+/// assert_eq!(s.capacity(), 100_000);
+///
+/// let t = spawn(move || {
+///     // the queue grows on demand while the receiver is behind
+///     for i in 0..10_000 {
+///         s.send(i).unwrap();
+///     }
+/// });
+///
+/// for i in 0..10_000 {
+///     assert_eq!(r.recv().unwrap(), i);
+/// }
+/// # t.join().unwrap();
+/// ```
+///
+/// The upper bound is enforced like the size of a bounded channel:
+///
+/// ```
+/// let (s, r) = kanal::bounded_lazy(1, 2);
+/// s.try_send(1).unwrap();
+/// s.try_send(2).unwrap();
+/// // the queue is full, the channel says no
+/// assert!(s.is_full());
+/// assert!(s.try_send(3).unwrap_err().is_timeout());
+/// assert_eq!(r.recv().unwrap(), 1);
+/// s.try_send(3).unwrap();
+/// ```
+pub fn bounded_lazy<T>(initial: usize, max: usize) -> (Sender<T>, Receiver<T>) {
+    let internal = Internal::new(initial.min(max), max);
+    (
+        Sender {
+            internal: internal.clone_unchecked(),
+        },
+        Receiver { internal },
+    )
+}
+
+/// Creates a new async bounded channel that allocates its queue on demand,
+/// and returns [`AsyncSender`] and [`AsyncReceiver`] of the channel for type
+/// T, you can get access to sync API of [`Sender`] and [`Receiver`] with
+/// `to_sync`, `as_async` or `clone_sync` based on your requirements, by
+/// calling them on async sender or receiver.
+///
+/// The channel keeps the contract of [`bounded_async`] with a size of `max`:
+/// once `max` messages wait in the queue, `send` waits for room and
+/// `try_send` fails. What changes is when the memory is paid for.
+/// [`bounded_async`] allocates all of its slots at construction; this
+/// channel opens with room for `initial` messages and doubles its queue
+/// when it runs out of room, the way [`unbounded_async`] does, without ever
+/// allocating more than `max` slots. See [`bounded_lazy`] for the details
+/// of the growth and of the arguments.
+///
+/// # Examples
+///
+/// ```
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// use tokio::spawn as co;
+///
+/// // room for 32 messages now, for 100_000 messages at most
+/// let (s, r) = kanal::bounded_lazy_async(32, 100_000);
+///
+/// co(async move {
+///     // the queue grows on demand while the receiver is behind
+///     for i in 0..10_000 {
+///         s.send(i).await?;
+///     }
+///     anyhow::Ok(())
+/// });
+///
+/// for i in 0..10_000 {
+///     assert_eq!(r.recv().await?, i);
+/// }
+/// anyhow::Ok(())
+/// # });
+/// ```
+#[cfg(feature = "async")]
+pub fn bounded_lazy_async<T>(
+    initial: usize,
+    max: usize,
+) -> (AsyncSender<T>, AsyncReceiver<T>) {
+    let internal = Internal::new(initial.min(max), max);
     (
         AsyncSender {
             internal: internal.clone_unchecked(),
@@ -1923,7 +2055,7 @@ const UNBOUNDED_STARTING_SIZE: usize = 32;
 /// assert_eq!(total, 39600);
 /// ```
 pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
-    let internal = Internal::new(false, UNBOUNDED_STARTING_SIZE);
+    let internal = Internal::new(UNBOUNDED_STARTING_SIZE, usize::MAX);
     (
         Sender {
             internal: internal.clone_unchecked(),
@@ -1963,7 +2095,7 @@ pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
 /// ```
 #[cfg(feature = "async")]
 pub fn unbounded_async<T>() -> (AsyncSender<T>, AsyncReceiver<T>) {
-    let internal = Internal::new(false, UNBOUNDED_STARTING_SIZE);
+    let internal = Internal::new(UNBOUNDED_STARTING_SIZE, usize::MAX);
     (
         AsyncSender {
             internal: internal.clone_unchecked(),

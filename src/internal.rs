@@ -41,17 +41,17 @@ impl<T> Internal<T> {
     pub(crate) unsafe fn drop(&self) {
         let _ = Box::from_raw(self.internal);
     }
-    /// Returns a channel internal with the required capacity
+    /// Returns a channel internal whose queue opens with room for
+    /// `initial_capacity` messages and holds at most `capacity` of them.
+    /// The queue buffer grows on demand between the two, see
+    /// [`ChannelInternal::enqueue`]. A `capacity` of `usize::MAX` acts like
+    /// there is no limit.
     #[inline(always)]
-    pub(crate) fn new(bounded: bool, capacity: usize) -> Internal<T> {
-        let mut abstract_capacity = capacity;
-        if !bounded {
-            // act like there is no limit
-            abstract_capacity = usize::MAX;
-        }
+    pub(crate) fn new(initial_capacity: usize, capacity: usize) -> Internal<T> {
+        debug_assert!(initial_capacity <= capacity);
         let wait_list_size = if capacity == 0 { 8 } else { 4 };
         let ret = ChannelInternal {
-            queue: VecDeque::with_capacity(capacity),
+            queue: VecDeque::with_capacity(initial_capacity),
             recv_blocking: false,
             wait_list: VecDeque::with_capacity(wait_list_size),
             recv_count: 1,
@@ -62,10 +62,7 @@ impl<T> Internal<T> {
 
         Internal {
             _guard: CacheGuard::new(()),
-            internal: Box::into_raw(Box::new((
-                Mutex::new(ret),
-                abstract_capacity,
-            ))),
+            internal: Box::into_raw(Box::new((Mutex::new(ret), capacity))),
         }
     }
 
@@ -202,7 +199,74 @@ impl<T> Cleanup<T> {
     }
 }
 
+/// Smallest buffer a growing queue allocates, so a queue that opens without
+/// any slot does not reallocate on each of its first messages.
+const MIN_QUEUE_GROWTH: usize = 4;
+
 impl<T> ChannelInternal<T> {
+    /// Appends a message to the channel queue, growing the queue buffer
+    /// first when it has no free slot left. The caller must hold a queue
+    /// shorter than the channel capacity `cap`.
+    ///
+    /// Channels created with their whole buffer never take the growth path;
+    /// lazy and unbounded channels double their buffer here, lazy ones
+    /// without ever allocating more than `cap` slots.
+    #[inline(always)]
+    pub(crate) fn enqueue(&mut self, data: T, cap: usize) {
+        debug_assert!(self.queue.len() < cap);
+        if unlikely(self.queue.len() == self.queue.capacity()) {
+            self.grow_queue(self.queue.len() + 1, cap);
+        }
+        self.queue.push_back(data);
+    }
+
+    /// Moves messages from the front of `elements` to the channel queue
+    /// until the queue holds `cap` messages or `elements` is empty, growing
+    /// the queue buffer at most once.
+    #[inline(always)]
+    pub(crate) fn enqueue_from(
+        &mut self,
+        elements: &mut VecDeque<T>,
+        cap: usize,
+    ) {
+        let len = self.queue.len();
+        let count = cap.saturating_sub(len).min(elements.len());
+        if unlikely(len + count > self.queue.capacity()) {
+            self.grow_queue(len + count, cap);
+        }
+        self.queue.extend(elements.drain(..count));
+    }
+
+    /// Puts a message back at the front of the channel queue. This is the
+    /// only way the queue can hold more than `cap` messages: the message
+    /// was already delivered, so it is kept even when the queue is full.
+    #[cfg(feature = "async")]
+    #[cold]
+    pub(crate) fn requeue_front(&mut self, data: T, cap: usize) {
+        if self.queue.len() == self.queue.capacity() {
+            self.grow_queue(self.queue.len() + 1, cap);
+        }
+        self.queue.push_front(data);
+    }
+
+    /// Grows the queue buffer to hold at least `required` messages. The
+    /// buffer doubles, but never past the channel capacity `cap`: once the
+    /// buffer reached it, only a re-queued message can ask for more, and it
+    /// gets exactly the slot it needs instead of a second buffer worth of
+    /// memory.
+    #[cold]
+    #[inline(never)]
+    fn grow_queue(&mut self, required: usize, cap: usize) {
+        let target = self
+            .queue
+            .capacity()
+            .saturating_mul(2)
+            .max(MIN_QUEUE_GROWTH)
+            .min(cap)
+            .max(required);
+        self.queue.reserve_exact(target - self.queue.len());
+    }
+
     /// Detaches all waiting signals and optionally the queued data for
     /// termination, so the caller can terminate/drop them after releasing
     /// the channel lock.
