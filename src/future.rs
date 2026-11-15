@@ -514,7 +514,17 @@ impl<T> Stream for ReceiveStream<'_, T> {
 
 impl<T> FusedStream for ReceiveStream<'_, T> {
     fn is_terminated(&self) -> bool {
-        self.receiver.is_terminated()
+        if self.terminated {
+            return true;
+        }
+        match self.future.sig.state() {
+            // The receive of the stream is registered in the waitlist or
+            // already completed by a sender: the next poll resolves it,
+            // possibly with a message that was delivered right before the
+            // channel got terminated, so the stream must still be polled.
+            FutureState::Pending | FutureState::Success => false,
+            _ => self.receiver.is_terminated(),
+        }
     }
 }
 

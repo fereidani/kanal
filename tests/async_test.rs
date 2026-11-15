@@ -695,6 +695,26 @@ mod asyncs {
         assert_eq!(stream.next().await, None);
     }
 
+    #[tokio::test]
+    async fn stream_not_terminated_while_holding_delivered_message() {
+        use futures::stream::StreamExt;
+        let (s, r) = new::<usize>(Some(0));
+        let mut stream = r.stream();
+        // register the receive signal of the stream in the waitlist
+        assert!(futures::poll!(stream.next()).is_pending());
+        // delivered directly into the stream, then the send side closes
+        // with an empty queue
+        s.send(1).await.unwrap();
+        drop(s);
+        assert!(r.is_terminated());
+        // the stream still has a message to yield, a fused consumer must
+        // keep polling it
+        assert!(!stream.is_terminated());
+        assert_eq!(stream.next().await, Some(1));
+        assert_eq!(stream.next().await, None);
+        assert!(stream.is_terminated());
+    }
+
     async fn two_msg(size: usize) {
         let (s, r) = bounded_async::<u8>(size);
         tokio::spawn(async move {
