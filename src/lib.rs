@@ -1593,36 +1593,6 @@ impl<T> AsyncReceiver<T> {
     /// Returns a [`ReceiveFuture`] to receive data from the channel
     /// asynchronously.
     ///
-    /// # Cancellation and Polling Considerations
-    ///
-    /// Due to current limitations in Rust's handling of future cancellation, if
-    /// a `ReceiveFuture` is dropped exactly at the time when new data is
-    /// written to the channel, it may result in the loss of the received
-    /// value. This behavior although memory-safe stems from the fact that
-    /// Rust does not provide a built-in, correct mechanism for cancelling
-    /// futures.
-    ///
-    /// On channels with a non-zero capacity, a value caught in this window is
-    /// pushed back to the front of the channel queue instead of being lost.
-    /// Because this happens after the delivery, the queue may momentarily
-    /// hold one element more than `capacity()`, so `len()` can transiently
-    /// exceed the capacity until the extra element is consumed. Only
-    /// zero-capacity (rendezvous) channels can still lose the value in this
-    /// window.
-    ///
-    /// Additionally, it is important to note that constructs such as
-    /// `tokio::select!` are not correct to use with kanal async channels.
-    /// Kanal's design does not rely on the conventional `poll` mechanism to
-    /// read messages. Because of its internal optimizations, the future may
-    /// complete without receiving the final poll, which prevents proper
-    /// handling of the message.
-    ///
-    /// As a result, once the `ReceiveFuture` is polled for the first time
-    /// (which registers the request to receive data), the programmer must
-    /// commit to completing the polling process. This ensures that messages
-    /// are correctly delivered and avoids potential race conditions associated
-    /// with cancellation.
-    ///
     /// # Examples
     ///
     /// ```
