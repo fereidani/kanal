@@ -287,7 +287,17 @@ impl<T> Drop for ReceiveFuture<'_, T> {
                 // (even for rendezvous channels); every receive path drains
                 // the queue first, preserving FIFO order.
                 let mut internal = acquire_internal(self.internal);
-                if let Some(receiver) = internal.next_recv() {
+                if unlikely(internal.recv_count == 0) {
+                    // The channel was closed after the delivery: no receive
+                    // can succeed anymore, so a re-queued message would stay
+                    // out of reach until the last channel instance is gone.
+                    // Drop it like close() dropped the queued messages,
+                    // outside of the critical section.
+                    drop(internal);
+                    // SAFETY: the message was delivered into this future and
+                    // never moved out
+                    unsafe { self.sig.drop_data() }
+                } else if let Some(receiver) = internal.next_recv() {
                     drop(internal);
                     // SAFETY: the message was delivered into this future and
                     // never moved out; the detached receiver signal is owned

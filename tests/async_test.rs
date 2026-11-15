@@ -541,6 +541,24 @@ mod asyncs {
     }
 
     #[tokio::test]
+    async fn recv_future_drop_after_close_drops_message() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (s, r) = new(Some(0));
+        let mut fut = Box::pin(r.recv());
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // delivered directly into the registered future
+        s.send(DropTester::new(counter.clone(), 7)).await.unwrap();
+        r.close().unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        // nobody can receive from the closed channel anymore, so the
+        // cancelled future must drop the message instead of parking it in
+        // the channel until the last instance is gone
+        drop(fut);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(r.len(), 0);
+    }
+
+    #[tokio::test]
     async fn drop_test_send_to_closed() {
         let (s, r) = new(Some(10));
         r.close().unwrap();
