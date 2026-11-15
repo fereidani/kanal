@@ -2031,6 +2031,14 @@ const UNBOUNDED_STARTING_SIZE: usize = 32;
 /// phase. If such growth is undesirable, consider using a bounded channel with
 /// an appropriate queue size.
 ///
+/// # Note
+/// If you know the upper limit of your queue, use [`bounded_lazy`] instead of
+/// this channel. It allocates its queue on demand in the same way, so it
+/// uses no more memory than an unbounded channel, but its queue stops
+/// growing at the limit you give it: a receiver that falls behind then makes
+/// the senders wait, instead of growing the queue until the process runs out
+/// of memory.
+///
 /// # Examples
 ///
 /// ```
@@ -2075,6 +2083,14 @@ pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
 /// substantially. This behavior is intentional and considered as a warmup
 /// phase. If such growth is undesirable, consider using a bounded channel with
 /// an appropriate queue size.
+///
+/// # Note
+/// If you know the upper limit of your queue, use [`bounded_lazy_async`]
+/// instead of this channel. It allocates its queue on demand in the same way,
+/// so it uses no more memory than an unbounded channel, but its queue stops
+/// growing at the limit you give it: a receiver that falls behind then makes
+/// the senders wait, instead of growing the queue until the process runs out
+/// of memory.
 ///
 /// # Examples
 ///

@@ -83,6 +83,19 @@ std::thread::spawn(move || {
 });
 ```
 
+Bounded channel with a lazily allocated queue:
+
+```rust,ignore
+// Room for 32 messages now, for ten million messages at most.
+// The queue grows on demand like the queue of an unbounded channel. At the
+// upper bound the channel acts like any full bounded channel: `send` waits,
+// `try_send` fails and `send_timeout` waits with a deadline.
+let (sender, receiver) = kanal::bounded_lazy(32, 10_000_000);
+
+// The async API has the same constructor
+let (sender, receiver) = kanal::bounded_lazy_async(32, 10_000_000);
+```
+
 ## Why use Kanal?
 
 - Kanal offers fast and efficient communication capabilities.
@@ -90,6 +103,7 @@ std::thread::spawn(move || {
 - Kanal provides a clean and intuitive API, making it easier to work with compared to other Rust libraries.
 - Similar to Golang, Kanal allows you to close channels using the `Close` function, enabling you to broadcast a close signal from any channel instance and close the channel for both senders and receivers.
 - Kanal includes high-performance MPMC (Multiple Producers Multiple Consumers) and SPSC (Single Producer Single Consumer) channels in a single package.
+- Kanal offers `bounded_lazy(initial, max)` channels next to `bounded(n)` and `unbounded()`: the queue opens with `initial` slots, grows on demand and stops at `max`, so a generous upper bound costs no memory until the traffic arrives. See [Unbounded Channels Are Mostly a Mistake](https://fereidani.com/unbounded-channels-are-mostly-a-mistake) for the reasoning.
 - Kanal's concurrency protocol is model-checked with [loom](https://github.com/tokio-rs/loom): the send/receive handoff, parking and termination paths are exhaustively verified against the C11 memory model, including data-race detection on the internal signal buffers. Run the models with `RUSTFLAGS="--cfg loom" cargo test --release --lib --test loom --all-features`.
 - Kanal's async receive operations are cancel-safe: dropping a `ReceiveFuture` mid-operation (for example when it loses a `tokio::select!` race) never loses a message — a message that was already delivered into the cancelled future is handed to the next waiting receiver or re-queued into the channel, a guarantee that is also model-checked with loom.
 
