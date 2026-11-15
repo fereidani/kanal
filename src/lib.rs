@@ -768,7 +768,7 @@ impl<T> Sender<T> {
     /// // Move the sender and the buffer into a new thread that will
     /// // push as many items as the channel can accept.
     /// let handle = std::thread::spawn(move || {
-    ///     /// // Prepare a deque with several values
+    ///     // Prepare a deque with several values
     ///     let mut buf = VecDeque::from(vec![1, 2, 3, 4, 5]);
     ///     // `send_many` consumes items from the front of the deque.
     ///     // It returns `Ok(())` when all possible items have been sent
