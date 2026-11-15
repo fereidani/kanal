@@ -411,6 +411,20 @@ mod asyncs {
     }
 
     #[tokio::test]
+    async fn futures_are_fused_after_completion() {
+        use futures_core::FusedFuture;
+        let (s, r) = new::<usize>(Some(1));
+        let mut send_fut = Box::pin(s.send(1));
+        assert!(!send_fut.is_terminated());
+        assert!(futures::poll!(send_fut.as_mut()).is_ready());
+        assert!(send_fut.is_terminated());
+        let mut recv_fut = Box::pin(r.recv());
+        assert!(!recv_fut.is_terminated());
+        assert!(futures::poll!(recv_fut.as_mut()).is_ready());
+        assert!(recv_fut.is_terminated());
+    }
+
+    #[tokio::test]
     async fn drop_test_send_to_closed() {
         let (s, r) = new(Some(10));
         r.close().unwrap();

@@ -3,7 +3,7 @@ use core::{
 };
 
 use branches::unlikely;
-use futures_core::{FusedStream, Future, Stream};
+use futures_core::{FusedFuture, FusedStream, Future, Stream};
 
 use crate::{
     internal::{acquire_internal, Internal},
@@ -227,6 +227,13 @@ impl<T> Future for SendFuture<'_, T> {
     }
 }
 
+impl<T> FusedFuture for SendFuture<'_, T> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.sig.state().is_done()
+    }
+}
+
 /// ReceiveFuture is a future for receiving an object from a channel
 /// asynchronously. It must be polled to complete the receive operation.
 #[must_use = "futures do nothing unless you .await or poll them"]
@@ -426,6 +433,13 @@ impl<T> Future for ReceiveFuture<'_, T> {
                 }
             };
         }
+    }
+}
+
+impl<T> FusedFuture for ReceiveFuture<'_, T> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.sig.state().is_done()
     }
 }
 
@@ -679,6 +693,13 @@ impl<T> Future for DrainIntoFuture<'_, '_, T> {
     }
 }
 
+impl<T> FusedFuture for DrainIntoFuture<'_, '_, T> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.sig.state().is_done()
+    }
+}
+
 /// SendManyFuture is a future for sending multiple objects to a channel
 /// asynchronously. It must be polled to complete the send operation.
 #[must_use = "futures do nothing unless you .await or poll them"]
@@ -845,5 +866,12 @@ impl<'a, 'b, T> Future for SendManyFuture<'a, 'b, T> {
                 return Poll::Ready(Ok(()));
             }
         }
+    }
+}
+
+impl<T> FusedFuture for SendManyFuture<'_, '_, T> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.finished
     }
 }
