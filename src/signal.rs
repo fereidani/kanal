@@ -285,7 +285,15 @@ impl<T> SyncSignal<T> {
             Ordering::Release,
             Ordering::Acquire,
         ) {
-            Ok(_) => loop {
+            // The signal is already in the starvation state when this wait
+            // follows an expired `wait_timeout` whose signal could not be
+            // cancelled: a counterpart detached it from the waitlist and is
+            // committed to completing it, reading or writing the owner's
+            // stack on the way. Returning before it finishes would hand
+            // that stack memory back while it is still in use, so park
+            // until the counterpart is done; it observes the starvation
+            // state and unparks this thread.
+            Ok(_) | Err(LOCKED_STARVATION) => loop {
                 park();
                 let v = self.state.load(Ordering::Relaxed);
                 if likely(v > LOCKED_STARVATION) {
@@ -313,7 +321,9 @@ impl<T> SyncSignal<T> {
             Ordering::Release,
             Ordering::Acquire,
         ) {
-            Ok(_) => loop {
+            // see the non-loom variant for why an already starving signal
+            // must keep waiting
+            Ok(_) | Err(LOCKED_STARVATION) => loop {
                 park();
                 let v = self.state.load(Ordering::Relaxed);
                 if v > LOCKED_STARVATION {
@@ -615,5 +625,51 @@ impl<T> AsyncSignal<T> {
             }
             yield_now();
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use core::{mem::MaybeUninit, pin::pin, time::Duration};
+    use std::time::Instant;
+
+    use super::{DynamicSignal, SyncSignal};
+    use crate::pointer::KanalPtr;
+
+    /// Lets a test complete a signal from another thread, the way the
+    /// channel does through its waitlist.
+    struct Detached<T>(DynamicSignal<T>);
+    unsafe impl<T: Send> Send for Detached<T> {}
+
+    /// A timed wait that expired leaves the signal in the starvation state.
+    /// When the owner then fails to cancel the signal, because a counterpart
+    /// already detached it from the waitlist, it falls back to `wait()`,
+    /// which must keep waiting for that counterpart no matter how long it
+    /// takes: the counterpart is about to access the owner's stack.
+    #[test]
+    fn wait_after_expired_timeout_waits_for_committed_counterpart() {
+        let mut slot = MaybeUninit::<[usize; 4]>::uninit();
+        let sig = pin!(SyncSignal::new(KanalPtr::new_write_address_ptr(
+            slot.as_mut_ptr()
+        )));
+        // the deadline already passed: the wait expires right after
+        // announcing that the owner is going to park
+        assert!(!sig.wait_timeout(Instant::now()));
+        assert!(!sig.is_terminated());
+        let counterpart = Detached(sig.dynamic_ptr());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let counterpart = counterpart;
+                // a counterpart that is slower than the spinning phase of
+                // wait(), e.g. a preempted thread
+                std::thread::sleep(Duration::from_millis(50));
+                // SAFETY: the signal is owned by this thread and completed
+                // exactly once while its owner is still waiting
+                unsafe { counterpart.0.send([7; 4]) }
+            });
+            assert!(sig.wait(), "wait() gave up on a committed counterpart");
+        });
+        // SAFETY: wait() reported a successful delivery
+        assert_eq!(unsafe { slot.assume_init() }, [7; 4]);
     }
 }
