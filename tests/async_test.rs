@@ -559,6 +559,25 @@ mod asyncs {
     }
 
     #[tokio::test]
+    async fn recv_future_drop_requeue_keeps_full_channel_full() {
+        let (s, r) = new::<usize>(Some(1));
+        let mut fut = Box::pin(r.recv());
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // delivered directly into the registered future
+        s.send(1).await.unwrap();
+        // takes the only slot of the queue
+        s.send(2).await.unwrap();
+        assert!(s.is_full());
+        // the re-queued message holds the queue one above the capacity
+        drop(fut);
+        assert_eq!(r.len(), 2);
+        assert!(s.is_full());
+        assert!(s.try_send(3).unwrap_err().is_timeout());
+        assert_eq!(r.recv().await.unwrap(), 1);
+        assert_eq!(r.recv().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
     async fn drop_test_send_to_closed() {
         let (s, r) = new(Some(10));
         r.close().unwrap();

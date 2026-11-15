@@ -146,9 +146,9 @@ macro_rules! shared_impl {
         /// Returns length of the queue.
         ///
         /// After an async receive was cancelled while a sender was
-        /// delivering to it, the re-queued message may transiently hold the
-        /// length one above the channel capacity; a rendezvous channel can
-        /// therefore briefly report a length of 1.
+        /// delivering to it, the re-queued message may hold the length one
+        /// above the channel capacity until it is received; a rendezvous
+        /// channel can therefore report a length of 1.
         ///
         /// # Examples
         ///
@@ -177,9 +177,7 @@ macro_rules! shared_impl {
         }
         /// Returns whether the channel queue is full or not
         /// full channels will block on send and recv calls
-        /// it always returns true for zero sized channels, except while a
-        /// message re-queued by a cancelled async receive transiently sits
-        /// in the queue.
+        /// it always returns true for zero sized channels.
         ///
         /// # Examples
         ///
@@ -190,8 +188,10 @@ macro_rules! shared_impl {
         /// assert_eq!(r.is_full(), true);
         /// ```
         pub fn is_full(&self) -> bool {
-            self.internal.capacity()
-                == acquire_internal(&self.internal).queue.len()
+            // not an equality check: a message re-queued by a cancelled
+            // async receive can hold the queue above the capacity
+            acquire_internal(&self.internal).queue.len()
+                >= self.internal.capacity()
         }
         /// Returns capacity of channel (not the queue)
         /// for unbounded channels, it will return usize::MAX.
