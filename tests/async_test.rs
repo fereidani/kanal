@@ -411,6 +411,55 @@ mod asyncs {
     }
 
     #[tokio::test]
+    async fn recv_future_drop_preserves_rendezvous_message() {
+        let (s, r) = new::<usize>(Some(0));
+        let mut fut = Box::pin(r.recv());
+        // register the receive signal in the waitlist
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // the sender completes by delivering directly into the registered
+        // future
+        s.send(1).await.unwrap();
+        // cancelling the future after the delivery must preserve the message
+        drop(fut);
+        assert_eq!(r.recv().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn recv_future_drop_redispatches_to_waiting_receiver() {
+        let (s, r) = new::<usize>(Some(0));
+        let mut fut1 = Box::pin(r.recv());
+        assert!(futures::poll!(fut1.as_mut()).is_pending());
+        // delivered directly into fut1
+        s.send(1).await.unwrap();
+        let mut fut2 = Box::pin(r.recv());
+        assert!(futures::poll!(fut2.as_mut()).is_pending());
+        // cancelling fut1 must hand the message over to the waiting fut2
+        drop(fut1);
+        match futures::poll!(fut2.as_mut()) {
+            std::task::Poll::Ready(v) => assert_eq!(v.unwrap(), 1),
+            std::task::Poll::Pending => panic!("message was not redispatched"),
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_future_drop_conserves_message_drop_count() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        {
+            let (s, r) = new(Some(0));
+            let mut fut = Box::pin(r.recv());
+            assert!(futures::poll!(fut.as_mut()).is_pending());
+            s.send(DropTester::new(counter.clone(), 7)).await.unwrap();
+            drop(fut);
+            // the message survived the cancellation and is received exactly
+            // once
+            let v = r.recv().await.unwrap();
+            assert_eq!(counter.load(Ordering::SeqCst), 0);
+            drop(v);
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn send_many_drop_reclaims_in_flight_element() {
         let (s, r) = new::<usize>(Some(0));
         let mut elements: VecDeque<usize> = (0..4).collect();
@@ -437,6 +486,58 @@ mod asyncs {
         assert!(!recv_fut.is_terminated());
         assert!(futures::poll!(recv_fut.as_mut()).is_ready());
         assert!(recv_fut.is_terminated());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aggressive_recv_cancellation_loses_no_messages() {
+        const N: usize = if cfg!(miri) { 16 } else { 1000 };
+        let (s, r) = new::<usize>(Some(0));
+        let sender = tokio::spawn(async move {
+            for i in 0..N {
+                s.send(i).await.unwrap();
+            }
+        });
+        let mut sum = 0usize;
+        let mut received = 0usize;
+        while received < N {
+            {
+                let mut fut = Box::pin(r.recv());
+                if let std::task::Poll::Ready(v) = futures::poll!(fut.as_mut())
+                {
+                    sum += v.unwrap();
+                    received += 1;
+                    continue;
+                }
+                // fut dropped here, racing a possible in-flight delivery
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sum, (0..N).sum::<usize>());
+        sender.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn select_cancellation_loses_no_messages() {
+        const N: usize = if cfg!(miri) { 16 } else { 1000 };
+        let (s, r) = new::<usize>(Some(0));
+        let sender = tokio::spawn(async move {
+            for i in 0..N {
+                s.send(i).await.unwrap();
+            }
+        });
+        let mut sum = 0usize;
+        let mut received = 0usize;
+        while received < N {
+            tokio::select! {
+                v = r.recv() => {
+                    sum += v.unwrap();
+                    received += 1;
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        assert_eq!(sum, (0..N).sum::<usize>());
+        sender.await.unwrap();
     }
 
     #[tokio::test]

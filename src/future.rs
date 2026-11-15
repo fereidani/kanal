@@ -54,6 +54,14 @@ impl FutureState {
 
 /// SendFuture is a future for sending an object to a channel asynchronously.
 /// It must be polled to complete the send operation.
+///
+/// # Cancel safety
+///
+/// Dropping an incomplete `SendFuture` (e.g. when it loses a `select!`
+/// race) never loses the message into the void: either the send is
+/// cancelled and the message is dropped in place, or a receiver had
+/// already committed to taking it, in which case the delivery completes.
+/// Note that a cancelled send therefore may still deliver its message.
 #[must_use = "futures do nothing unless you .await or poll them"]
 pub struct SendFuture<'a, T> {
     internal: &'a Internal<T>,
@@ -236,6 +244,15 @@ impl<T> FusedFuture for SendFuture<'_, T> {
 
 /// ReceiveFuture is a future for receiving an object from a channel
 /// asynchronously. It must be polled to complete the receive operation.
+///
+/// # Cancel safety
+///
+/// Dropping an incomplete `ReceiveFuture` (e.g. when it loses a `select!`
+/// race) never loses a message: if a sender had already delivered a
+/// message into the cancelled future, the message is handed to the next
+/// waiting receiver, or re-queued at the front of the channel queue
+/// otherwise, preserving FIFO order. The re-queue may transiently hold
+/// one message above the channel capacity, even for rendezvous channels.
 #[must_use = "futures do nothing unless you .await or poll them"]
 pub struct ReceiveFuture<'a, T> {
     is_stream: bool,
@@ -260,28 +277,28 @@ impl<T> Drop for ReceiveFuture<'_, T> {
             // either it is unregistered or a sender got signal ownership,
             // receiver should wait until the response
             if !state.is_unregistered() && self.sig.blocking_wait() {
-                // got ownership of data that is not going to be used ever
-                // again, so drop it this is actually a bug in
-                // user code but we should handle it gracefully
-                // and we warn user in debug mode
-                // SAFETY: data is not moved it's safe to drop it or put it back
-                // to the channel queue
-                unsafe {
-                    if self.internal.capacity() == 0 {
-                        #[cfg(debug_assertions)]
-                        println!(
-                            "warning: ReceiveFuture dropped while send operation is in progress"
-                        );
-                        self.sig.drop_data();
-                    } else {
-                        // fallback: push it back to the front of the channel
-                        // queue to avoid losing it; this may transiently
-                        // exceed the channel capacity by one element, which
-                        // is preferable to dropping delivered data
-                        acquire_internal(self.internal)
-                            .queue
-                            .push_front(self.sig.assume_init())
-                    }
+                // A sender committed a message into this future, but the
+                // future is cancelled before returning it (e.g. it lost a
+                // select! race). The sender already observed a successful
+                // delivery, so the message must survive: hand it to the next
+                // waiting receiver if one exists, otherwise re-queue it at
+                // the front of the channel queue. The re-queue may
+                // transiently hold one message above the channel capacity
+                // (even for rendezvous channels); every receive path drains
+                // the queue first, preserving FIFO order.
+                let mut internal = acquire_internal(self.internal);
+                if let Some(receiver) = internal.next_recv() {
+                    drop(internal);
+                    // SAFETY: the message was delivered into this future and
+                    // never moved out; the detached receiver signal is owned
+                    // and completed exactly once
+                    unsafe { receiver.send(self.sig.assume_init()) }
+                } else {
+                    // SAFETY: the message was delivered into this future and
+                    // never moved out
+                    internal
+                        .queue
+                        .push_front(unsafe { self.sig.assume_init() });
                 }
             }
         }
@@ -345,6 +362,19 @@ impl<T> Future for ReceiveFuture<'_, T> {
                             notify.notify();
                             return Poll::Ready(Ok(v));
                         }
+                    } else if unlikely(!internal.queue.is_empty()) {
+                        // A message delivered into a cancelled ReceiveFuture
+                        // was re-queued by its drop; even rendezvous channels
+                        // must consume it (before the closed checks, so it is
+                        // never stranded behind a "closed" error).
+                        // SAFETY: the queue was checked as non-empty under the
+                        // lock
+                        let v = unsafe {
+                            internal.queue.pop_front().unwrap_unchecked()
+                        };
+                        drop(internal);
+                        this.sig.set_state_relaxed(FutureState::Done);
+                        return Poll::Ready(Ok(v));
                     }
                     if let Some(t) = internal.next_send() {
                         drop(internal);

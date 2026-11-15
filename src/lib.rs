@@ -145,6 +145,11 @@ macro_rules! shared_impl {
         }
         /// Returns length of the queue.
         ///
+        /// After an async receive was cancelled while a sender was
+        /// delivering to it, the re-queued message may transiently hold the
+        /// length one above the channel capacity; a rendezvous channel can
+        /// therefore briefly report a length of 1.
+        ///
         /// # Examples
         ///
         /// ```
@@ -172,7 +177,9 @@ macro_rules! shared_impl {
         }
         /// Returns whether the channel queue is full or not
         /// full channels will block on send and recv calls
-        /// it always returns true for zero sized channels.
+        /// it always returns true for zero sized channels, except while a
+        /// message re-queued by a cancelled async receive transiently sits
+        /// in the queue.
         ///
         /// # Examples
         ///
@@ -473,6 +480,15 @@ macro_rules! shared_recv_impl {
                     notify.notify();
                     return Ok(Some(v));
                 }
+            } else if unlikely(!internal.queue.is_empty()) {
+                // a message delivered into a cancelled ReceiveFuture was
+                // re-queued by its drop; even rendezvous channels must
+                // consume it before the closed checks
+                // SAFETY: the queue was checked as non-empty under the lock
+                let v =
+                    unsafe { internal.queue.pop_front().unwrap_unchecked() };
+                drop(internal);
+                return Ok(Some(v));
             }
             if let Some(p) = internal.next_send() {
                 // SAFETY: it's safe to receive from owned signal once
@@ -536,6 +552,17 @@ macro_rules! shared_recv_impl {
                         notify.notify();
                         return Ok(Some(v));
                     }
+                } else if unlikely(!internal.queue.is_empty()) {
+                    // a message delivered into a cancelled ReceiveFuture
+                    // was re-queued by its drop; even rendezvous channels
+                    // must consume it before the closed checks
+                    // SAFETY: the queue was checked as non-empty under the
+                    // lock
+                    let v = unsafe {
+                        internal.queue.pop_front().unwrap_unchecked()
+                    };
+                    drop(internal);
+                    return Ok(Some(v));
                 }
                 if let Some(p) = internal.next_send() {
                     // SAFETY: it's safe to receive from owned signal once
@@ -1012,6 +1039,15 @@ impl<T> Sender<T> {
 impl<T> AsyncSender<T> {
     /// Sends data asynchronously to the channel.
     ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned [`SendFuture`] before completion (e.g. when it
+    /// loses a `select!` race) never loses the message into the void: either
+    /// the send is cancelled and the message is dropped in place, or a
+    /// receiver had already committed to taking it, in which case the
+    /// delivery completes. A cancelled send therefore may still deliver its
+    /// message.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1226,6 +1262,14 @@ impl<T> Receiver<T> {
                 notify.notify();
                 return Ok(v);
             }
+        } else if unlikely(!internal.queue.is_empty()) {
+            // a message delivered into a cancelled ReceiveFuture was
+            // re-queued by its drop; even rendezvous channels must consume
+            // it before the closed checks
+            // SAFETY: the queue was checked as non-empty under the lock
+            let v = unsafe { internal.queue.pop_front().unwrap_unchecked() };
+            drop(internal);
+            return Ok(v);
         }
         if let Some(p) = internal.next_send() {
             drop(internal);
@@ -1319,6 +1363,14 @@ impl<T> Receiver<T> {
                 notify.notify();
                 return Ok(v);
             }
+        } else if unlikely(!internal.queue.is_empty()) {
+            // a message delivered into a cancelled ReceiveFuture was
+            // re-queued by its drop; even rendezvous channels must consume
+            // it before the closed and deadline checks
+            // SAFETY: the queue was checked as non-empty under the lock
+            let v = unsafe { internal.queue.pop_front().unwrap_unchecked() };
+            drop(internal);
+            return Ok(v);
         }
         if let Some(p) = internal.next_send() {
             drop(internal);
@@ -1586,6 +1638,16 @@ impl<T> AsyncReceiver<T> {
     /// # anyhow::Ok(())
     /// # });
     /// ```
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned [`ReceiveFuture`] before completion (e.g. when
+    /// it loses a `select!` race) never loses a message: a message that was
+    /// already delivered into the cancelled future is handed to the next
+    /// waiting receiver, or re-queued at the front of the channel queue
+    /// otherwise, preserving FIFO order. The re-queue may transiently hold
+    /// one message above the channel capacity, even for rendezvous
+    /// channels.
     #[inline(always)]
     pub fn recv(&'_ self) -> ReceiveFuture<'_, T> {
         ReceiveFuture::new_ref(&self.internal)
@@ -1593,6 +1655,14 @@ impl<T> AsyncReceiver<T> {
     /// Creates a asynchronous stream for the channel to receive messages,
     /// [`ReceiveStream`] borrows the [`AsyncReceiver`], after dropping it,
     /// receiver will be available and usable again.
+    ///
+    /// # Cancel safety
+    ///
+    /// The stream is fully cancel-safe: dropping it at any point, or
+    /// cancelling a `next()` call in a `select!` race, never loses a
+    /// message. A message delivered during cancellation is either returned
+    /// by the next `next()` call, handed to another waiting receiver, or
+    /// re-queued into the channel.
     ///
     /// # Examples
     ///

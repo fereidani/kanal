@@ -91,6 +91,7 @@ std::thread::spawn(move || {
 - Similar to Golang, Kanal allows you to close channels using the `Close` function, enabling you to broadcast a close signal from any channel instance and close the channel for both senders and receivers.
 - Kanal includes high-performance MPMC (Multiple Producers Multiple Consumers) and SPSC (Single Producer Single Consumer) channels in a single package.
 - Kanal's concurrency protocol is model-checked with [loom](https://github.com/tokio-rs/loom): the send/receive handoff, parking and termination paths are exhaustively verified against the C11 memory model, including data-race detection on the internal signal buffers. Run the models with `RUSTFLAGS="--cfg loom" cargo test --release --lib --test loom --all-features`.
+- Kanal's async receive operations are cancel-safe: dropping a `ReceiveFuture` mid-operation (for example when it loses a `tokio::select!` race) never loses a message — a message that was already delivered into the cancelled future is handed to the next waiting receiver or re-queued into the channel, a guarantee that is also model-checked with loom.
 
 ### Benchmark Results
 
