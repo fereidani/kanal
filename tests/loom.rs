@@ -150,6 +150,48 @@ fn unbounded_send_recv_close() {
     });
 }
 
+/// Lazily allocated bounded channel: the first message takes the single
+/// initial slot, the second makes the queue grow under the channel lock
+/// and the third reaches the upper bound and parks in the waitlist; FIFO
+/// order must hold across the growth and the queue/signal boundary.
+#[test]
+fn bounded_lazy_grows_then_blocks() {
+    loom::model(|| {
+        let (s, r) = kanal::bounded_lazy::<usize>(1, 2);
+        let sender = thread::spawn(move || {
+            s.send(1).unwrap();
+            s.send(2).unwrap();
+            s.send(3).unwrap();
+        });
+        assert_eq!(r.recv().unwrap(), 1);
+        assert_eq!(r.recv().unwrap(), 2);
+        assert_eq!(r.recv().unwrap(), 3);
+        sender.join().unwrap();
+    });
+}
+
+/// Two senders racing for the room of a lazily allocated queue that has
+/// to grow for the second message while the receiver drains it.
+#[test]
+fn bounded_lazy_two_senders() {
+    loom::model(|| {
+        let (s, r) = kanal::bounded_lazy::<Big>(0, 2);
+        let s2 = s.clone();
+        let a = thread::spawn(move || {
+            s.send(Big::new(1)).unwrap();
+        });
+        let b = thread::spawn(move || {
+            s2.send(Big::new(2)).unwrap();
+        });
+        let first = r.recv().unwrap();
+        let second = r.recv().unwrap();
+        assert_eq!(first.0[0] + second.0[0], 3);
+        assert_ne!(first, second);
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+}
+
 /// Sending into a channel whose receiver is concurrently dropped must
 /// always fail, whether the drop lands before the send registers or
 /// terminates the already parked sender.
@@ -331,6 +373,26 @@ mod async_models {
             let r = r.as_sync();
             assert_eq!(r.recv().unwrap(), 1);
             assert_eq!(r.recv().unwrap(), 2);
+            sender.join().unwrap();
+        });
+    }
+
+    /// Async sends into a lazily allocated bounded channel: the queue
+    /// grows for the second message and the third send suspends at the
+    /// upper bound until the receiver makes room.
+    #[test]
+    fn async_bounded_lazy_grows_then_suspends() {
+        loom::model(|| {
+            let (s, r) = kanal::bounded_lazy_async::<usize>(1, 2);
+            let sender = thread::spawn(move || {
+                block_on(s.send(1)).unwrap();
+                block_on(s.send(2)).unwrap();
+                block_on(s.send(3)).unwrap();
+            });
+            let r = r.as_sync();
+            assert_eq!(r.recv().unwrap(), 1);
+            assert_eq!(r.recv().unwrap(), 2);
+            assert_eq!(r.recv().unwrap(), 3);
             sender.join().unwrap();
         });
     }

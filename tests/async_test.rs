@@ -17,8 +17,8 @@ mod asyncs {
 
     use futures_core::FusedStream;
     use kanal::{
-        bounded_async, unbounded_async, AsyncReceiver, AsyncSender,
-        ReceiveError, SendError,
+        bounded_async, bounded_lazy_async, unbounded_async, AsyncReceiver,
+        AsyncSender, ReceiveError, SendError,
     };
 
     use crate::utils::*;
@@ -934,5 +934,135 @@ mod asyncs {
         // now the channel is terminated
         assert!(r.drain_into_blocking(&mut buf).await.is_err());
         assert_eq!(buf, vec![0]);
+    }
+
+    // Lazily allocated bounded channel tests
+
+    #[tokio::test]
+    async fn bounded_lazy_enforces_upper_bound() {
+        let (s, r) = bounded_lazy_async::<usize>(1, 4);
+        assert!(s.is_bounded());
+        assert_eq!(s.capacity(), 4);
+        // the queue grows from its single initial slot up to the upper
+        // bound, none of these sends has to wait
+        for i in 0..4 {
+            let mut fut = Box::pin(s.send(i));
+            assert!(futures::poll!(fut.as_mut()).is_ready());
+        }
+        assert!(s.is_full());
+        assert!(s.try_send(4).unwrap_err().is_timeout());
+        // at the upper bound the send waits for the receiver
+        let mut fut = Box::pin(s.send(4));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        assert_eq!(r.len(), 4);
+        assert_eq!(r.recv().await.unwrap(), 0);
+        fut.await.unwrap();
+        for i in 1..5 {
+            assert_eq!(r.recv().await.unwrap(), i);
+        }
+        assert_eq!(r.try_recv().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn bounded_lazy_send_many() {
+        let (s, r) = bounded_lazy_async::<usize>(2, 100);
+        let h = tokio::spawn(async move {
+            let mut msgs = (0..1000).collect::<VecDeque<usize>>();
+            // fills the queue up to the upper bound in one step and waits
+            // with the rest
+            s.send_many(&mut msgs).await.unwrap();
+            assert!(msgs.is_empty());
+        });
+        for i in 0..1000 {
+            assert_eq!(r.recv().await.unwrap(), i);
+        }
+        h.await.unwrap();
+        assert_eq!(r.recv().await, Err(ReceiveError()));
+    }
+
+    #[tokio::test]
+    async fn bounded_lazy_drain_into_blocking() {
+        let (s, r) = bounded_lazy_async::<usize>(0, 16);
+        tokio::spawn(async move {
+            for i in 0..1000 {
+                s.send(i).await.unwrap();
+            }
+        });
+        let mut buf = Vec::new();
+        while buf.len() < 1000 {
+            r.drain_into_blocking(&mut buf).await.unwrap();
+        }
+        assert_eq!(buf, (0..1000).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn bounded_lazy_drop_test_in_queue() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (s, r) = bounded_lazy_async(1, 100);
+        for _ in 0..100 {
+            s.send(DropTester::new(counter.clone(), 1234))
+                .await
+                .unwrap();
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        r.close().unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 100_usize);
+    }
+
+    #[tokio::test]
+    async fn seq_lazy() {
+        let (tx, rx) = bounded_lazy_async(0, MESSAGES);
+
+        for _i in 0..MESSAGES {
+            tx.send(Box::new(1)).await.unwrap();
+        }
+
+        for _ in 0..MESSAGES {
+            assert_eq!(rx.recv().await.unwrap(), Box::new(1));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spsc_lazy() {
+        let (tx, rx) = bounded_lazy_async(0, 1024);
+
+        tokio::spawn(async move {
+            for i in 0..MESSAGES {
+                tx.send(Box::new(i)).await.unwrap();
+            }
+        });
+
+        for i in 0..MESSAGES {
+            assert_eq!(rx.recv().await.unwrap(), Box::new(i));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn mpmc_lazy() {
+        let (tx, rx) = bounded_lazy_async(1, 64);
+        let mut list = Vec::new();
+        for _ in 0..THREADS {
+            let tx = tx.clone();
+            let h = tokio::spawn(async move {
+                for _i in 0..MESSAGES / THREADS {
+                    tx.send(Box::new(1)).await.unwrap();
+                }
+            });
+            list.push(h);
+        }
+
+        for _ in 0..THREADS {
+            let rx = rx.clone();
+            let h = tokio::spawn(async move {
+                for _i in 0..MESSAGES / THREADS {
+                    assert_eq!(rx.recv().await.unwrap(), Box::new(1));
+                }
+            });
+            list.push(h);
+        }
+
+        for h in list {
+            h.await.unwrap();
+        }
     }
 }

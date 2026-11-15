@@ -469,3 +469,112 @@ impl<T> ChannelInternal<T> {
         (self.ref_count == 0, cleanup)
     }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::acquire_internal;
+    use crate::{bounded, bounded_lazy, unbounded, Sender};
+
+    /// Count of slots the queue buffer of the channel has allocated.
+    fn allocated<T>(s: &Sender<T>) -> usize {
+        acquire_internal(&s.internal).queue.capacity()
+    }
+
+    #[test]
+    fn bounded_allocates_all_slots_at_construction() {
+        let (s, _r) = bounded::<u64>(1000);
+        assert_eq!(allocated(&s), 1000);
+        for i in 0..1000 {
+            s.send(i).unwrap();
+        }
+        assert_eq!(allocated(&s), 1000);
+    }
+
+    #[test]
+    fn lazy_opens_with_initial_slots() {
+        let (s, _r) = bounded_lazy::<[u8; 64]>(32, 10_000_000);
+        assert_eq!(allocated(&s), 32);
+        let (s, _r) = bounded_lazy::<[u8; 64]>(0, 10_000_000);
+        assert_eq!(allocated(&s), 0);
+        // an initial size above the upper bound is lowered to it
+        let (s, _r) = bounded_lazy::<u64>(100, 8);
+        assert_eq!(allocated(&s), 8);
+    }
+
+    #[test]
+    fn lazy_doubles_and_stops_at_upper_bound() {
+        let (s, _r) = bounded_lazy::<u64>(3, 20);
+        let mut steps = vec![allocated(&s)];
+        for i in 0..20 {
+            s.try_send(i).unwrap();
+            let slots = allocated(&s);
+            if slots != *steps.last().unwrap() {
+                steps.push(slots);
+            }
+        }
+        // the last step is cut to the upper bound instead of doubling
+        // past it
+        assert_eq!(steps, [3, 6, 12, 20]);
+        assert!(s.try_send(20).is_err());
+        assert_eq!(allocated(&s), 20);
+    }
+
+    #[test]
+    fn lazy_without_initial_slots_starts_small() {
+        let (s, _r) = bounded_lazy::<u64>(0, 100);
+        s.try_send(1).unwrap();
+        assert_eq!(allocated(&s), 4);
+        // never more slots than the upper bound, even for the first step
+        let (s, _r) = bounded_lazy::<u64>(0, 2);
+        s.try_send(1).unwrap();
+        assert_eq!(allocated(&s), 2);
+    }
+
+    #[test]
+    fn lazy_send_many_grows_once_to_what_it_needs() {
+        let (s, r) = bounded_lazy::<u64>(2, 1000);
+        let mut elements = (0..100).collect();
+        s.send_many(&mut elements).unwrap();
+        assert_eq!(allocated(&s), 100);
+        // a batch bigger than the room left stops at the upper bound
+        let (s2, _r2) = bounded_lazy::<u64>(2, 10);
+        let mut elements: std::collections::VecDeque<u64> = (0..10).collect();
+        s2.send_many(&mut elements).unwrap();
+        assert_eq!(allocated(&s2), 10);
+        for i in 0..100 {
+            assert_eq!(r.recv().unwrap(), i);
+        }
+    }
+
+    #[test]
+    fn unbounded_keeps_doubling() {
+        let (s, _r) = unbounded::<u64>();
+        assert_eq!(allocated(&s), 32);
+        for i in 0..33 {
+            s.send(i).unwrap();
+        }
+        assert_eq!(allocated(&s), 64);
+        for i in 0..32 {
+            s.send(i).unwrap();
+        }
+        assert_eq!(allocated(&s), 128);
+    }
+
+    /// A message re-queued above the capacity of a full queue takes
+    /// exactly one more slot instead of doubling the whole buffer.
+    #[cfg(feature = "async")]
+    #[test]
+    fn requeue_above_capacity_takes_one_slot() {
+        let (s, r) = bounded::<u64>(8);
+        for i in 1..=8 {
+            s.send(i).unwrap();
+        }
+        acquire_internal(&s.internal).requeue_front(0, 8);
+        assert_eq!(allocated(&s), 9);
+        assert_eq!(s.len(), 9);
+        assert!(s.is_full());
+        for i in 0..=8 {
+            assert_eq!(r.recv().unwrap(), i);
+        }
+    }
+}

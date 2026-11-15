@@ -12,7 +12,10 @@ use std::{
     time::Duration,
 };
 
-use kanal::{bounded, unbounded, ReceiveError, Receiver, SendError, Sender};
+use kanal::{
+    bounded, bounded_lazy, unbounded, ReceiveError, Receiver, SendError,
+    SendTimeoutError, Sender,
+};
 use utils::*;
 
 fn new<T>(cap: Option<usize>) -> (Sender<T>, Receiver<T>) {
@@ -611,4 +614,223 @@ fn send_many_1() {
 #[test]
 fn send_many_u() {
     send_many(None);
+}
+
+// Lazily allocated bounded channel tests
+
+#[test]
+fn bounded_lazy_enforces_upper_bound() {
+    let (s, r) = bounded_lazy::<usize>(1, 8);
+    assert!(s.is_bounded());
+    assert_eq!(s.capacity(), 8);
+    assert_eq!(r.capacity(), 8);
+    // the queue grows from its single initial slot up to the upper bound
+    for i in 0..8 {
+        assert!(!s.is_full());
+        s.try_send(i).unwrap();
+    }
+    assert!(s.is_full());
+    assert_eq!(s.len(), 8);
+    // and says no at the upper bound, giving the message back
+    assert_eq!(s.try_send(8), Err(SendTimeoutError::Timeout(8)));
+    assert_eq!(s.try_send_realtime(8), Err(SendTimeoutError::Timeout(8)));
+    assert_eq!(
+        s.send_timeout(8, Duration::from_millis(10)),
+        Err(SendTimeoutError::Timeout(8))
+    );
+    assert_eq!(s.len(), 8);
+    for i in 0..8 {
+        assert_eq!(r.recv().unwrap(), i);
+    }
+    assert_eq!(r.try_recv().unwrap(), None);
+    // room is available again after the queue is drained
+    s.try_send(8).unwrap();
+    assert_eq!(r.recv().unwrap(), 8);
+}
+
+#[test]
+fn bounded_lazy_without_initial_slots() {
+    let (s, r) = bounded_lazy::<usize>(0, 100);
+    for i in 0..100 {
+        s.try_send(i).unwrap();
+    }
+    assert!(s.try_send(100).unwrap_err().is_timeout());
+    for i in 0..100 {
+        assert_eq!(r.recv().unwrap(), i);
+    }
+}
+
+#[test]
+fn bounded_lazy_initial_above_max_is_lowered() {
+    let (s, r) = bounded_lazy::<usize>(100, 2);
+    assert_eq!(s.capacity(), 2);
+    s.try_send(1).unwrap();
+    s.try_send(2).unwrap();
+    assert!(s.try_send(3).unwrap_err().is_timeout());
+    assert_eq!(r.recv().unwrap(), 1);
+    assert_eq!(r.recv().unwrap(), 2);
+}
+
+#[test]
+fn bounded_lazy_zero_max_is_rendezvous() {
+    let (s, r) = bounded_lazy::<usize>(16, 0);
+    assert_eq!(s.capacity(), 0);
+    assert!(s.is_full());
+    // nothing is ever queued without a receiver
+    assert!(s.try_send(1).unwrap_err().is_timeout());
+    assert_eq!(s.len(), 0);
+    let t = thread::spawn(move || {
+        for i in 0..100 {
+            s.send(i).unwrap();
+        }
+    });
+    for i in 0..100 {
+        assert_eq!(r.recv().unwrap(), i);
+    }
+    t.join().unwrap();
+}
+
+#[test]
+fn bounded_lazy_unlimited_max_is_unbounded() {
+    let (s, r) = bounded_lazy::<usize>(0, usize::MAX);
+    assert!(!s.is_bounded());
+    for i in 0..1000 {
+        s.send(i).unwrap();
+    }
+    for i in 0..1000 {
+        assert_eq!(r.recv().unwrap(), i);
+    }
+}
+
+/// The queue grows while its content wraps around the end of the buffer;
+/// the order of the messages must survive every growth step.
+#[test]
+fn bounded_lazy_keeps_order_while_growing_wrapped_queue() {
+    let (s, r) = bounded_lazy::<usize>(3, 1000);
+    let mut next_send = 0;
+    let mut next_recv = 0;
+    // each round sends three messages and receives two, so the backlog
+    // keeps growing with the queue head moving through the buffer
+    while next_send < 1500 {
+        for _ in 0..3 {
+            s.send(next_send).unwrap();
+            next_send += 1;
+        }
+        for _ in 0..2 {
+            assert_eq!(r.recv().unwrap(), next_recv);
+            next_recv += 1;
+        }
+    }
+    assert_eq!(r.len(), next_send - next_recv);
+    while next_recv < next_send {
+        assert_eq!(r.recv().unwrap(), next_recv);
+        next_recv += 1;
+    }
+}
+
+/// A sender that reached the upper bound waits in the waitlist and its
+/// message must be taken in order once the receiver makes room.
+#[test]
+fn bounded_lazy_sender_waits_at_upper_bound() {
+    let (s, r) = bounded_lazy::<usize>(0, 4);
+    for i in 0..4 {
+        s.send(i).unwrap();
+    }
+    let t = thread::spawn(move || {
+        // the queue is full, this send has to wait for the receiver
+        s.send(4).unwrap();
+        s.send(5).unwrap();
+    });
+    delay();
+    assert_eq!(r.len(), 4);
+    for i in 0..6 {
+        assert_eq!(r.recv().unwrap(), i);
+    }
+    t.join().unwrap();
+    assert_eq!(r.recv(), Err(ReceiveError()));
+}
+
+#[test]
+fn bounded_lazy_send_many_and_drain_into() {
+    let (s, r) = bounded_lazy::<usize>(2, 100);
+    let mut msgs: std::collections::VecDeque<usize> = (0..150).collect();
+    let t = thread::spawn(move || {
+        // fills the queue up to the upper bound in one step and waits
+        // with the rest
+        s.send_many(&mut msgs).unwrap();
+        assert!(msgs.is_empty());
+    });
+    let mut received = Vec::new();
+    while received.len() < 150 {
+        r.drain_into_blocking(&mut received).unwrap();
+    }
+    assert_eq!(received, (0..150).collect::<Vec<_>>());
+    t.join().unwrap();
+}
+
+#[test]
+fn bounded_lazy_drop_test_in_queue() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let (s, r) = bounded_lazy(1, 100);
+    for _ in 0..100 {
+        s.send(DropTester::new(counter.clone(), 1234)).unwrap();
+    }
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    r.close().unwrap();
+    assert_eq!(counter.load(Ordering::SeqCst), 100_usize);
+}
+
+#[test]
+fn seq_lazy() {
+    let (tx, rx) = bounded_lazy(0, MESSAGES);
+
+    for _i in 0..MESSAGES {
+        tx.send(Box::new(1)).unwrap();
+    }
+
+    for _ in 0..MESSAGES {
+        assert_eq!(rx.recv().unwrap(), Box::new(1));
+    }
+}
+
+#[test]
+fn spsc_lazy() {
+    let (tx, rx) = bounded_lazy(0, 1024);
+
+    crossbeam::scope(|scope| {
+        scope.spawn(|_| {
+            for i in 0..MESSAGES {
+                tx.send(Box::new(i)).unwrap();
+            }
+        });
+
+        for i in 0..MESSAGES {
+            assert_eq!(rx.recv().unwrap(), Box::new(i));
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn mpmc_lazy() {
+    let (tx, rx) = bounded_lazy(1, 64);
+
+    crossbeam::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|_| {
+                for _i in 0..MESSAGES / THREADS {
+                    tx.send(Box::new(1)).unwrap();
+                }
+            });
+        }
+
+        for _ in 0..THREADS {
+            scope.spawn(|_| {
+                for _ in 0..MESSAGES / THREADS {
+                    assert_eq!(rx.recv().unwrap(), Box::new(1));
+                }
+            });
+        }
+    })
+    .unwrap();
 }
