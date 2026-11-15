@@ -738,6 +738,47 @@ impl<'a, 'b, T> SendManyFuture<'a, 'b, T> {
     }
 }
 
+impl<T> Drop for SendManyFuture<'_, '_, T> {
+    fn drop(&mut self) {
+        // An element is held by the inner future only while it sits in the
+        // wait queue; outside of that all pending elements live in
+        // `elements` and are simply left with the caller.
+        if !self.in_wait_queue {
+            return;
+        }
+        let fut = self.fut.get_mut();
+        let state = fut.sig.state();
+        if state.is_done() {
+            return;
+        }
+        // in_wait_queue implies the signal was registered (reset_send stores
+        // Pending before push_signal), so the state here is Pending, Success
+        // or Failure. Reclaim the in-flight element back into the caller's
+        // deque instead of destroying it, so cancellation leaves every
+        // unsent element in `elements`.
+        let reclaim = if state.is_pending()
+            && acquire_internal(self.internal)
+                .cancel_send_signal(fut.sig.as_tagged_ptr())
+        {
+            // cancelled in time, the element never moved
+            true
+        } else {
+            // A receiver popped the signal and is committed to consuming
+            // (or terminating) it; wait for the outcome. On termination the
+            // element failed to move and is reclaimed.
+            !fut.sig.blocking_wait()
+        };
+        // mark the inner future finished so its own drop does not touch the
+        // delivered (or moved out below) element again
+        fut.sig.set_state_relaxed(FutureState::Done);
+        if reclaim {
+            // SAFETY: the element failed to move to a receiver and this
+            // future is its only owner
+            self.elements.push_front(unsafe { fut.sig.assume_init() });
+        }
+    }
+}
+
 impl<'a, 'b, T> Future for SendManyFuture<'a, 'b, T> {
     type Output = Result<(), SendError<T>>;
 

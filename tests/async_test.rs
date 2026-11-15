@@ -411,6 +411,21 @@ mod asyncs {
     }
 
     #[tokio::test]
+    async fn send_many_drop_reclaims_in_flight_element() {
+        let (s, r) = new::<usize>(Some(0));
+        let mut elements: VecDeque<usize> = (0..4).collect();
+        {
+            let mut fut = Box::pin(s.send_many(&mut elements));
+            // rendezvous channel with no receiver: the first element moves
+            // into the wait queue
+            assert!(futures::poll!(fut.as_mut()).is_pending());
+        }
+        // cancellation must reclaim the in-flight element into the deque
+        assert_eq!(elements, VecDeque::from(vec![0, 1, 2, 3]));
+        drop(r);
+    }
+
+    #[tokio::test]
     async fn futures_are_fused_after_completion() {
         use futures_core::FusedFuture;
         let (s, r) = new::<usize>(Some(1));

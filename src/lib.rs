@@ -1065,6 +1065,13 @@ impl<T> AsyncSender<T> {
     /// # anyhow::Ok(())
     /// # });
     /// ```
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned [`SendManyFuture`] before completion leaves
+    /// every unsent element (including one that was in flight in the wait
+    /// queue and got cancelled in time) in `elements`, so no element is
+    /// lost or destroyed by cancellation.
     #[inline(always)]
     pub fn send_many<'a, 'b>(
         &'a self,
