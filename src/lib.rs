@@ -291,9 +291,10 @@ macro_rules! shared_impl {
         /// the corresponding `send` operations complete successfully; the
         /// data is simply discarded by this side.
         ///
-        /// The channel itself stays open. Queue capacity is preserved so later
-        /// sends do not need to reallocate the internal buffer from scratch.
-        /// Messages that arrive after `clear` returns are not affected.
+        /// The channel itself stays open and keeps its queue buffer, so
+        /// `clear` does not allocate and later sends do not need to allocate
+        /// the buffer again. Messages that arrive after `clear` returns are
+        /// not affected.
         ///
         /// Returns [`ReceiveError`] if the receive side is already closed
         /// (for example after [`close`](Self::close)).
@@ -316,19 +317,28 @@ macro_rules! shared_impl {
                 return Err(ReceiveError());
             }
             let senders = internal.take_sends();
-            let cap = internal.queue.capacity();
-            let dropped = core::mem::replace(
-                &mut internal.queue,
-                VecDeque::with_capacity(cap),
-            );
+            // Take the queue out of the channel, so its messages are
+            // dropped after the lock is released.
+            let mut queue = core::mem::take(&mut internal.queue);
             drop(internal);
-            drop(dropped);
+            queue.clear();
             for p in senders {
                 // SAFETY: detached via take_sends; complete exactly once
                 unsafe {
                     let _ = p.recv();
                 }
             }
+            // Give the emptied buffer back to the channel, unless the
+            // channel was closed or sends already allocated a buffer that
+            // is in use.
+            let mut internal = acquire_internal(&self.internal);
+            if internal.recv_count > 0
+                && internal.queue.is_empty()
+                && internal.queue.capacity() < queue.capacity()
+            {
+                core::mem::swap(&mut internal.queue, &mut queue);
+            }
+            drop(internal);
             Ok(())
         }
     };

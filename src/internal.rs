@@ -480,6 +480,56 @@ mod tests {
         acquire_internal(&s.internal).queue.capacity()
     }
 
+    /// Address of the queue buffer of the channel, valid for comparison
+    /// while the queue is empty.
+    fn buffer<T>(s: &Sender<T>) -> *const T {
+        acquire_internal(&s.internal).queue.as_slices().0.as_ptr()
+    }
+
+    #[test]
+    fn clear_keeps_queue_buffer() {
+        let (s, r) = bounded::<u64>(1000);
+        let buf = buffer(&s);
+        // An empty channel is left as it is
+        r.clear().unwrap();
+        assert_eq!((allocated(&s), buffer(&s)), (1000, buf));
+        for i in 0..1000 {
+            s.send(i).unwrap();
+        }
+        r.clear().unwrap();
+        assert_eq!(r.len(), 0);
+        assert_eq!((allocated(&s), buffer(&s)), (1000, buf));
+
+        // A grown queue keeps the buffer it has grown to
+        let (s, r) = unbounded::<u64>();
+        for i in 0..1000 {
+            s.send(i).unwrap();
+        }
+        let slots = allocated(&s);
+        assert!(slots >= 1000);
+        r.clear().unwrap();
+        let buf = buffer(&s);
+        assert_eq!(allocated(&s), slots);
+        for i in 0..1000 {
+            s.send(i).unwrap();
+        }
+        r.clear().unwrap();
+        assert_eq!((allocated(&s), buffer(&s)), (slots, buf));
+
+        // A lazy queue does not get more slots than it has grown to
+        let (s, r) = bounded_lazy::<u64>(3, 20);
+        for i in 0..5 {
+            s.send(i).unwrap();
+        }
+        r.clear().unwrap();
+        assert_eq!(allocated(&s), 6);
+        for i in 0..20 {
+            s.send(i).unwrap();
+        }
+        assert!(s.is_full());
+        assert_eq!(allocated(&s), 20);
+    }
+
     #[test]
     fn bounded_allocates_all_slots_at_construction() {
         let (s, _r) = bounded::<u64>(1000);
