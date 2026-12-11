@@ -3,7 +3,10 @@ use crate::mutex::{Mutex, MutexGuard};
 use crate::signal::DynamicSignal;
 extern crate alloc;
 use alloc::collections::VecDeque;
-use core::fmt::Debug;
+use core::{
+    fmt::Debug,
+    panic::{RefUnwindSafe, UnwindSafe},
+};
 #[cfg(all(feature = "std-mutex", not(loom)))]
 use std::sync::{Mutex, MutexGuard};
 
@@ -35,6 +38,12 @@ unsafe impl<T: Send> Send for Internal<T> {}
 // threads, so an unbounded Sync impl would let !Send types (e.g. Rc) cross
 // thread boundaries through safe code.
 unsafe impl<T: Send> Sync for Internal<T> {}
+// A caught panic does not leave a broken channel behind: no code of `T`
+// runs while the channel lock is held (messages are only moved under it and
+// dropped after it is released), and unwinding releases the lock without
+// poisoning it (acquire_internal ignores the poison flag of the std mutex).
+impl<T> UnwindSafe for Internal<T> {}
+impl<T> RefUnwindSafe for Internal<T> {}
 
 impl<T> Internal<T> {
     #[inline(always)]
