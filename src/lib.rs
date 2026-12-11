@@ -1590,6 +1590,62 @@ impl<T> Receiver<T> {
         unsafe { transmute(self) }
     }
 
+    /// Returns a blocking iterator over the messages of the channel.
+    ///
+    /// Each call to `next` blocks like [`Self::recv`] until a message is
+    /// available, and returns `None` once the channel is closed or
+    /// terminated. After that the iterator keeps returning `None`.
+    ///
+    /// The iterator borrows the receiver, `for message in &receiver` is a
+    /// shorthand for it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::thread::spawn;
+    /// let (s, r) = kanal::bounded(0);
+    /// let t = spawn(move || {
+    ///     for i in 0..3 {
+    ///         s.send(i).unwrap();
+    ///     }
+    /// });
+    /// // ends when the sender is dropped
+    /// let received: Vec<_> = r.iter().collect();
+    /// assert_eq!(received, [0, 1, 2]);
+    /// // the receiver is still usable
+    /// assert!(r.is_terminated());
+    /// # t.join().unwrap();
+    /// ```
+    pub fn iter(&self) -> Iter<'_, T> {
+        Iter {
+            receiver: self,
+            terminated: false,
+        }
+    }
+
+    /// Returns a non-blocking iterator over the messages of the channel.
+    ///
+    /// Each call to `next` behaves like [`Self::try_recv`]: it returns a
+    /// message that is available right now, and `None` when there is none
+    /// or when the channel is closed. The iterator never blocks waiting
+    /// for a message, so a later call to `next` can return a message
+    /// again. To move all available messages at once prefer
+    /// [`Self::drain_into`], which takes the channel lock a single time.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let (s, r) = kanal::unbounded();
+    /// s.send(1).unwrap();
+    /// s.send(2).unwrap();
+    /// // the sender is alive, the iterator ends without waiting for it
+    /// let received: Vec<_> = r.try_iter().collect();
+    /// assert_eq!(received, [1, 2]);
+    /// ```
+    pub fn try_iter(&self) -> TryIter<'_, T> {
+        TryIter { receiver: self }
+    }
+
     shared_impl!();
 }
 
@@ -1598,6 +1654,66 @@ impl<T> Iterator for Receiver<T> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.recv().ok()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Receiver<T> {
+    type Item = T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// A blocking iterator over the messages of a channel, created by
+/// [`Receiver::iter`].
+pub struct Iter<'a, T> {
+    receiver: &'a Receiver<T>,
+    /// Set by the first failed receive. A message that a cancelled async
+    /// receive puts back to the queue can make a receive succeed after a
+    /// failed one, the flag keeps the iterator fused in that case too.
+    terminated: bool,
+}
+
+impl<T> Iterator for Iter<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if unlikely(self.terminated) {
+            return None;
+        }
+        let message = self.receiver.recv().ok();
+        self.terminated = message.is_none();
+        message
+    }
+}
+
+impl<T> core::iter::FusedIterator for Iter<'_, T> {}
+
+impl<T> fmt::Debug for Iter<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Iter {{ .. }}")
+    }
+}
+
+/// A non-blocking iterator over the messages of a channel, created by
+/// [`Receiver::try_iter`].
+pub struct TryIter<'a, T> {
+    receiver: &'a Receiver<T>,
+}
+
+impl<T> Iterator for TryIter<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.receiver.try_recv().ok().flatten()
+    }
+}
+
+impl<T> fmt::Debug for TryIter<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TryIter {{ .. }}")
     }
 }
 
