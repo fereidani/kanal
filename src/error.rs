@@ -79,8 +79,16 @@ impl<T> SendTimeoutError<T> {
 
 impl<T> std::error::Error for SendTimeoutError<T> {}
 
+impl<T> From<SendError<T>> for SendTimeoutError<T> {
+    /// A send without timeout fails only on a closed channel.
+    #[inline]
+    fn from(err: SendError<T>) -> Self {
+        SendTimeoutError::Closed(err.0)
+    }
+}
+
 /// Error type for channel receive operations without timeout
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct ReceiveError();
 impl core::error::Error for ReceiveError {}
 impl fmt::Display for ReceiveError {
@@ -90,7 +98,7 @@ impl fmt::Display for ReceiveError {
 }
 
 /// Error type for channel receive operations with timeout
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ReceiveErrorTimeout {
     /// Indicates that the channel is closed on both sides with a call to
     /// `close()`
@@ -111,6 +119,13 @@ impl ReceiveErrorTimeout {
     }
 }
 impl core::error::Error for ReceiveErrorTimeout {}
+impl From<ReceiveError> for ReceiveErrorTimeout {
+    /// A receive without timeout fails only on a closed channel.
+    #[inline]
+    fn from(_: ReceiveError) -> Self {
+        ReceiveErrorTimeout::Closed
+    }
+}
 impl fmt::Display for ReceiveErrorTimeout {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         fmt::Display::fmt(
@@ -124,7 +139,7 @@ impl fmt::Display for ReceiveErrorTimeout {
 }
 
 /// Error type for closing a channel when channel is already closed
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct CloseError();
 impl std::error::Error for CloseError {}
 impl fmt::Display for CloseError {
