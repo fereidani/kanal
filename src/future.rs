@@ -588,9 +588,12 @@ impl<'a, 'b, T> DrainIntoFuture<'a, 'b, T> {
     #[inline(always)]
     fn drain_available(&mut self) -> usize {
         let mut internal = acquire_internal(self.internal);
-        let senders = internal.take_sends();
-        let available = internal.queue.len() + senders.len();
+        // Reserve before the senders are detached: a reserve that panics
+        // on a capacity overflow leaves them in the waitlist, detached
+        // they would wait forever.
+        let available = internal.queue.len() + internal.waiting_sends();
         self.vec.reserve(available);
+        let senders = internal.take_sends();
         self.vec.extend(internal.queue.drain(..));
         drop(internal);
         for p in senders {
@@ -643,13 +646,16 @@ impl<T> Future for DrainIntoFuture<'_, '_, T> {
                     this.sig.set_state_relaxed(FutureState::Done);
                     return Poll::Ready(Err(ReceiveError()));
                 }
+                let available = internal.queue.len() + internal.waiting_sends();
+                // Reserve before the senders are detached: a reserve that
+                // panics on a capacity overflow leaves them in the
+                // waitlist, detached they would wait forever.
+                this.vec.reserve(available);
                 // Take the waiting senders and complete them after
                 // releasing the lock, so wake side effects never run inside
                 // the critical section.
                 let senders = internal.take_sends();
-                let available = internal.queue.len() + senders.len();
                 if available > 0 {
-                    this.vec.reserve(available);
                     this.vec.extend(internal.queue.drain(..));
                     drop(internal);
                     this.sig.set_state_relaxed(FutureState::Done);

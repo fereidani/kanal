@@ -366,6 +366,17 @@ impl<T> ChannelInternal<T> {
         core::mem::take(&mut self.wait_list)
     }
 
+    /// Returns the count of send signals in the waitlist, which is the
+    /// count of signals the next [`Self::take_sends`] returns.
+    #[inline(always)]
+    pub(crate) fn waiting_sends(&self) -> usize {
+        if self.recv_blocking {
+            0
+        } else {
+            self.wait_list.len()
+        }
+    }
+
     /// Adds new sender/receiver signal to the waitlist
     #[inline(always)]
     pub(crate) fn push_signal(&mut self, s: DynamicSignal<T>) {

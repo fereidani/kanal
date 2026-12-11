@@ -652,15 +652,18 @@ macro_rules! shared_recv_impl {
             if unlikely(internal.recv_count == 0) {
                 return Err(ReceiveError());
             }
+            let required_cap = internal.queue.len() + internal.waiting_sends();
+            // Reserve room for every element we are about to drain;
+            // Vec::reserve guarantees capacity for `len + required_cap` and
+            // is a no-op when the existing capacity is already sufficient.
+            // It runs before the senders are detached: a reserve that
+            // panics on a capacity overflow leaves them in the waitlist,
+            // detached they would wait forever.
+            vec.reserve(required_cap);
             // Take the waiting senders and complete them after releasing
             // the lock, so unpark/wake side effects never run inside the
             // critical section.
             let senders = internal.take_sends();
-            let required_cap = internal.queue.len() + senders.len();
-            // Reserve room for every element we are about to drain;
-            // Vec::reserve guarantees capacity for `len + required_cap` and
-            // is a no-op when the existing capacity is already sufficient.
-            vec.reserve(required_cap);
             vec.extend(internal.queue.drain(..));
             drop(internal);
             for p in senders {
@@ -1471,13 +1474,16 @@ impl<T> Receiver<T> {
         if unlikely(internal.recv_count == 0) {
             return Err(ReceiveError());
         }
+        let available = internal.queue.len() + internal.waiting_sends();
+        // Reserve before the senders are detached: a reserve that panics
+        // on a capacity overflow leaves them in the waitlist, detached
+        // they would wait forever.
+        vec.reserve(available);
         // Take the waiting senders and complete them after releasing
         // the lock, so unpark/wake side effects never run inside the
         // critical section.
         let senders = internal.take_sends();
-        let available = internal.queue.len() + senders.len();
         if available > 0 {
-            vec.reserve(available);
             vec.extend(internal.queue.drain(..));
             drop(internal);
             for p in senders {
