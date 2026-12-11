@@ -834,3 +834,38 @@ fn mpmc_lazy() {
     })
     .unwrap();
 }
+
+#[test]
+fn clear_completes_senders_when_message_drop_panics() {
+    struct Bomb(bool);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            if self.0 && !thread::panicking() {
+                panic!("message dropped");
+            }
+        }
+    }
+    // A panicking message in the queue, and one in the hand of the first
+    // of three blocked senders.
+    let (s, r) = bounded::<Bomb>(1);
+    s.send(Bomb(true)).unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    for i in 0..3 {
+        let s = s.clone();
+        let done = done.clone();
+        thread::spawn(move || {
+            // Senders are queued in order of their arrival
+            thread::sleep(Duration::from_millis(50 * i));
+            done.send(s.send(Bomb(i == 0)).is_ok()).unwrap();
+        });
+    }
+    thread::sleep(Duration::from_millis(300));
+    let r2 = r.clone();
+    assert!(thread::spawn(move || r2.clear()).join().is_err());
+    for _ in 0..3 {
+        assert!(finished.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    assert_eq!(r.len(), 0);
+    s.send(Bomb(false)).unwrap();
+    assert!(r.recv().is_ok());
+}

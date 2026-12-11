@@ -199,6 +199,31 @@ impl<T> Cleanup<T> {
     }
 }
 
+/// Receives the message of every detached send signal and drops it, which
+/// completes the send operation of each waiting sender.
+///
+/// A message that panics on drop does not leave the senders after it
+/// waiting forever: they are completed while the panic unwinds.
+pub(crate) fn discard_sends<T>(senders: VecDeque<DynamicSignal<T>>) {
+    struct Remaining<T>(VecDeque<DynamicSignal<T>>);
+    impl<T> Remaining<T> {
+        fn complete(&mut self) {
+            while let Some(p) = self.0.pop_front() {
+                // SAFETY: the signals were detached from the waitlist under
+                // the lock, their owners can no longer cancel them, and
+                // this side receives from each of them exactly once.
+                drop(unsafe { p.recv() });
+            }
+        }
+    }
+    impl<T> Drop for Remaining<T> {
+        fn drop(&mut self) {
+            self.complete();
+        }
+    }
+    Remaining(senders).complete();
+}
+
 /// Smallest buffer a growing queue allocates, so a queue that opens without
 /// any slot does not reallocate on each of its first messages.
 const MIN_QUEUE_GROWTH: usize = 4;

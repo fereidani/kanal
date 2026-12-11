@@ -32,7 +32,9 @@ use branches::unlikely;
 pub use error::*;
 #[cfg(feature = "async")]
 pub use future::*;
-use internal::{acquire_internal, try_acquire_internal, Internal};
+use internal::{
+    acquire_internal, discard_sends, try_acquire_internal, Internal,
+};
 use pointer::KanalPtr;
 use signal::*;
 
@@ -321,13 +323,10 @@ macro_rules! shared_impl {
             // dropped after the lock is released.
             let mut queue = core::mem::take(&mut internal.queue);
             drop(internal);
+            // Complete the senders before any queued message is dropped: a
+            // message that panics on drop must not leave them waiting.
+            discard_sends(senders);
             queue.clear();
-            for p in senders {
-                // SAFETY: detached via take_sends; complete exactly once
-                unsafe {
-                    let _ = p.recv();
-                }
-            }
             // Give the emptied buffer back to the channel, unless the
             // channel was closed or sends already allocated a buffer that
             // is in use.
