@@ -288,6 +288,65 @@ fn drain_into_blocking_two_senders() {
     });
 }
 
+/// clear racing a rendezvous sender: the message is either discarded by
+/// clear, which must complete the parked sender, or it stays on its way to
+/// the receive that follows.
+#[test]
+fn clear_races_rendezvous_sender() {
+    loom::model(|| {
+        let (s, r) = kanal::bounded::<Big>(0);
+        let a = thread::spawn(move || {
+            s.send(Big::new(1)).unwrap();
+        });
+        r.clear().unwrap();
+        if let Ok(v) = r.recv() {
+            assert_eq!(v, Big::new(1));
+        }
+        a.join().unwrap();
+    });
+}
+
+/// clear racing a sender that fills a one-slot queue and then waits: clear
+/// takes the queue out of the channel and gives the buffer back later, a
+/// send in between must neither be lost nor delivered twice.
+#[test]
+fn clear_races_queued_and_waiting_sends() {
+    loom::model(|| {
+        let (s, r) = kanal::bounded::<usize>(1);
+        let a = thread::spawn(move || {
+            s.send(1).unwrap();
+            s.send(2).unwrap();
+        });
+        r.clear().unwrap();
+        let mut last = 0;
+        while let Ok(v) = r.recv() {
+            assert!(v > last);
+            last = v;
+        }
+        a.join().unwrap();
+    });
+}
+
+/// clear next to a waiting receiver: it must leave the receive signal in
+/// the waitlist for the sender.
+#[test]
+fn clear_races_receiver_and_sender() {
+    loom::model(|| {
+        let (s, r) = kanal::bounded::<Big>(0);
+        let r2 = r.clone();
+        let a = thread::spawn(move || {
+            let _ = s.send(Big::new(3));
+        });
+        let b = thread::spawn(move || r2.recv().ok());
+        r.clear().unwrap();
+        drop(r);
+        a.join().unwrap();
+        if let Some(v) = b.join().unwrap() {
+            assert_eq!(v, Big::new(3));
+        }
+    });
+}
+
 #[cfg(feature = "async")]
 mod async_models {
     use core::{
@@ -393,6 +452,24 @@ mod async_models {
             assert_eq!(r.recv().unwrap(), 1);
             assert_eq!(r.recv().unwrap(), 2);
             assert_eq!(r.recv().unwrap(), 3);
+            sender.join().unwrap();
+        });
+    }
+
+    /// clear racing a suspended async sender: clear must wake the future
+    /// of the message it discards.
+    #[test]
+    fn async_clear_races_sender() {
+        loom::model(|| {
+            let (s, r) = kanal::bounded_async::<usize>(0);
+            let sender = thread::spawn(move || {
+                block_on(s.send(5)).unwrap();
+            });
+            let r = r.as_sync();
+            r.clear().unwrap();
+            if let Ok(v) = r.recv() {
+                assert_eq!(v, 5);
+            }
             sender.join().unwrap();
         });
     }

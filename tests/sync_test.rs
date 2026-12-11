@@ -836,6 +836,150 @@ fn mpmc_lazy() {
 }
 
 #[test]
+fn clear_discards_queue_and_blocked_senders() {
+    struct Counted(Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (s, r) = bounded(2);
+    s.send(Counted(drops.clone())).unwrap();
+    s.send(Counted(drops.clone())).unwrap();
+    let handles: Vec<_> = (0..3)
+        .map(|_| {
+            let s = s.clone();
+            let drops = drops.clone();
+            thread::spawn(move || s.send(Counted(drops)))
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    r.clear().unwrap();
+    // The blocked sends complete as if their messages were received
+    for h in handles {
+        assert!(h.join().unwrap().is_ok());
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 5);
+    assert_eq!(r.len(), 0);
+    // The channel stays open
+    s.send(Counted(drops.clone())).unwrap();
+    drop(r.recv().unwrap());
+    assert_eq!(drops.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn clear_completes_rendezvous_senders() {
+    let (s, r) = bounded::<usize>(0);
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let s = s.clone();
+            thread::spawn(move || s.send(i))
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    r.clear().unwrap();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(r.try_recv().unwrap(), None);
+}
+
+#[test]
+fn clear_keeps_waiting_receivers() {
+    let (s, r) = bounded::<usize>(0);
+    let r2 = r.clone();
+    let h = thread::spawn(move || r2.recv().unwrap());
+    thread::sleep(Duration::from_millis(100));
+    r.clear().unwrap();
+    s.send(7).unwrap();
+    assert_eq!(h.join().unwrap(), 7);
+}
+
+#[test]
+fn clear_on_closed_and_disconnected_channels() {
+    // Messages of dropped senders are still discarded
+    let (s, r) = bounded(4);
+    s.send(1).unwrap();
+    drop(s);
+    r.clear().unwrap();
+    assert_eq!(r.recv(), Err(ReceiveError()));
+
+    let (s, r) = bounded(4);
+    s.send(1).unwrap();
+    r.close().unwrap();
+    assert_eq!(r.clear(), Err(ReceiveError()));
+
+    // The send side clears the channel while a receiver is alive
+    let (s, r) = bounded(4);
+    s.send(1).unwrap();
+    s.clear().unwrap();
+    assert_eq!(r.len(), 0);
+    drop(r);
+    assert_eq!(s.clear(), Err(ReceiveError()));
+}
+
+#[test]
+fn clear_keeps_capacity_limits() {
+    let (s, r) = bounded_lazy::<usize>(2, 5);
+    for _ in 0..2 {
+        for i in 0..5 {
+            s.send(i).unwrap();
+        }
+        assert!(s.is_full());
+        assert!(s.try_send(5).unwrap_err().is_timeout());
+        r.clear().unwrap();
+        assert!(r.is_empty());
+    }
+
+    let (s, r) = unbounded::<()>();
+    s.send(()).unwrap();
+    r.clear().unwrap();
+    s.send(()).unwrap();
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn clear_message_drop_can_use_the_channel() {
+    struct Reenter(Sender<Option<Reenter>>);
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            assert!(self.0.try_send(None).is_ok());
+        }
+    }
+    let (s, r) = bounded(4);
+    s.send(Some(Reenter(s.clone()))).unwrap();
+    s.send(Some(Reenter(s.clone()))).unwrap();
+    r.clear().unwrap();
+    // Each dropped message has sent a new one, after the clear
+    assert_eq!(r.len(), 2);
+}
+
+#[test]
+fn clear_races_send_timeout() {
+    let (s, r) = bounded::<[usize; 4]>(0);
+    let running = Arc::new(AtomicUsize::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let s = s.clone();
+            let running = running.clone();
+            thread::spawn(move || {
+                for i in 0..2000 {
+                    let _ = s.send_timeout([i; 4], Duration::from_micros(20));
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+            })
+        })
+        .collect();
+    while running.load(Ordering::SeqCst) > 0 {
+        r.clear().unwrap();
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
 fn clear_completes_senders_when_message_drop_panics() {
     struct Bomb(bool);
     impl Drop for Bomb {

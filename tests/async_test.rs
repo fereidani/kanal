@@ -1065,4 +1065,87 @@ mod asyncs {
             h.await.unwrap();
         }
     }
+
+    // Clear tests
+
+    #[tokio::test]
+    async fn clear_completes_suspended_senders() {
+        let (s, r) = bounded_async::<usize>(1);
+        s.send(0).await.unwrap();
+        let mut first = Box::pin(s.send(1));
+        let mut second = Box::pin(s.send(2));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        r.clear().unwrap();
+        // the suspended sends complete as if their messages were received
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(r.len(), 0);
+        assert_eq!(r.try_recv().unwrap(), None);
+        // the channel stays open
+        s.send(3).await.unwrap();
+        assert_eq!(r.recv().await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn clear_discards_one_element_of_suspended_send_many() {
+        let (s, r) = bounded_async::<usize>(0);
+        let mut elements: VecDeque<usize> = (0..5).collect();
+        let mut fut = Box::pin(s.send_many(&mut elements));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // only the element the future is offering is available to clear
+        r.clear().unwrap();
+        let (sent, received) = tokio::join!(fut, async {
+            let mut received = Vec::new();
+            for _ in 0..4 {
+                received.push(r.recv().await.unwrap());
+            }
+            received
+        });
+        sent.unwrap();
+        assert_eq!(received, vec![1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn clear_drops_each_message_once() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (s, r) = bounded_async(2);
+        s.send(DropTester::new(counter.clone(), 1)).await.unwrap();
+        s.send(DropTester::new(counter.clone(), 2)).await.unwrap();
+        let mut fut = Box::pin(s.send(DropTester::new(counter.clone(), 3)));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        r.clear().unwrap();
+        fut.await.unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+        assert_eq!(r.clone_sync().clear(), Ok(()));
+        r.close().unwrap();
+        assert_eq!(r.clear(), Err(ReceiveError()));
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clear_races_cancelled_senders() {
+        let (s, r) = bounded_async::<[usize; 4]>(0);
+        let mut list = Vec::new();
+        for _ in 0..4 {
+            let s = s.clone();
+            list.push(tokio::spawn(async move {
+                for i in 0..2000 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_micros(50),
+                        s.send([i; 4]),
+                    )
+                    .await;
+                }
+            }));
+        }
+        drop(s);
+        while r.sender_count() > 0 {
+            r.clear().unwrap();
+            tokio::task::yield_now().await;
+        }
+        for h in list {
+            h.await.unwrap();
+        }
+    }
 }
