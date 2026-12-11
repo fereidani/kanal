@@ -1013,3 +1013,177 @@ fn clear_completes_senders_when_message_drop_panics() {
     s.send(Bomb(false)).unwrap();
     assert!(r.recv().is_ok());
 }
+
+#[test]
+fn drain_into_keeps_senders_when_reserve_panics() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let (s, r) = bounded::<()>(0);
+    let t = thread::spawn(move || s.send(()));
+    // let the sender reach the waitlist
+    delay();
+    // a vector that cannot take one more element: reserving room for the
+    // message of the waiting sender panics with a capacity overflow
+    let mut full = vec![(); usize::MAX];
+    assert!(catch_unwind(AssertUnwindSafe(|| r.drain_into(&mut full))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        r.drain_into_blocking(&mut full)
+    }))
+    .is_err());
+    // the sender was not detached by the failed drains, a receive still
+    // completes it
+    assert_eq!(r.recv_timeout(Duration::from_secs(5)), Ok(()));
+    t.join().unwrap().unwrap();
+}
+
+#[test]
+fn iter_blocks_until_senders_are_gone() {
+    for cap in [Some(0), Some(1), Some(10), None] {
+        let (s, r) = new::<usize>(cap);
+        let t = thread::spawn(move || {
+            for i in 0..100 {
+                s.send(i).unwrap();
+            }
+        });
+        let mut iter = r.iter();
+        for i in 0..100 {
+            assert_eq!(iter.next(), Some(i));
+        }
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+        t.join().unwrap();
+        // the receiver was only borrowed
+        assert!(r.is_terminated());
+    }
+}
+
+#[test]
+fn iter_by_reference() {
+    let (s, r) = bounded::<usize>(4);
+    for i in 0..4 {
+        s.send(i).unwrap();
+    }
+    drop(s);
+    let mut received = Vec::new();
+    for message in &r {
+        received.push(message);
+    }
+    assert_eq!(received, [0, 1, 2, 3]);
+    assert_eq!(r.recv(), Err(ReceiveError()));
+}
+
+#[test]
+fn iter_ends_on_close() {
+    let (s, r) = bounded::<usize>(4);
+    s.send(1).unwrap();
+    let mut iter = r.iter();
+    assert_eq!(iter.next(), Some(1));
+    s.close().unwrap();
+    assert_eq!(iter.next(), None);
+}
+
+#[test]
+fn try_iter_never_blocks() {
+    let (s, r) = bounded::<usize>(2);
+    assert_eq!(r.try_iter().next(), None);
+    s.send(1).unwrap();
+    s.send(2).unwrap();
+    // a sender waiting on the full queue is received too
+    let s2 = s.clone();
+    let t = thread::spawn(move || s2.send(3).unwrap());
+    delay();
+    let mut iter = r.try_iter();
+    assert_eq!(iter.by_ref().collect::<Vec<_>>(), [1, 2, 3]);
+    t.join().unwrap();
+    // not fused: messages sent later are returned
+    s.send(4).unwrap();
+    assert_eq!(iter.next(), Some(4));
+    assert_eq!(iter.next(), None);
+    drop(s);
+    assert_eq!(iter.next(), None);
+
+    // rendezvous channel: only a waiting sender has a message
+    let (s, r) = bounded::<usize>(0);
+    assert_eq!(r.try_iter().next(), None);
+    let t = thread::spawn(move || s.send(1).unwrap());
+    delay();
+    assert_eq!(r.try_iter().collect::<Vec<_>>(), [1]);
+    t.join().unwrap();
+}
+
+#[test]
+fn same_channel() {
+    let (s, r) = bounded::<usize>(1);
+    let (s2, r2) = bounded::<usize>(1);
+    assert!(s.same_channel(&s));
+    assert!(s.same_channel(&s.clone()));
+    assert!(r.same_channel(&r.clone()));
+    assert!(!s.same_channel(&s2));
+    assert!(!r.same_channel(&r2));
+    // closing the channel does not change its identity
+    s.close().unwrap();
+    assert!(s.same_channel(&s.clone()));
+}
+
+#[test]
+fn error_conversions() {
+    use kanal::{CloseError, ReceiveErrorTimeout};
+
+    assert_eq!(
+        SendTimeoutError::from(SendError(1)),
+        SendTimeoutError::Closed(1)
+    );
+    assert_eq!(
+        ReceiveErrorTimeout::from(ReceiveError()),
+        ReceiveErrorTimeout::Closed
+    );
+
+    // `?` lifts the error of an operation without timeout
+    fn relay(
+        s: &Sender<usize>,
+        r: &Receiver<usize>,
+    ) -> Result<(), ReceiveErrorTimeout> {
+        let first = r.recv()?;
+        let second = r.recv_timeout(Duration::from_millis(1))?;
+        let _ = s.try_send(first + second);
+        Ok(())
+    }
+    let (s, r) = bounded::<usize>(1);
+    s.send(1).unwrap();
+    assert_eq!(relay(&s, &r), Err(ReceiveErrorTimeout::Timeout));
+    drop(s);
+    let (s, _r2) = bounded::<usize>(1);
+    assert_eq!(relay(&s, &r), Err(ReceiveErrorTimeout::Closed));
+
+    fn is_copy<T: Copy>() {}
+    is_copy::<ReceiveError>();
+    is_copy::<ReceiveErrorTimeout>();
+    is_copy::<CloseError>();
+}
+
+#[test]
+fn channel_is_unwind_safe() {
+    use std::panic::{catch_unwind, RefUnwindSafe, UnwindSafe};
+
+    fn is_unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+    // messages that are not unwind safe themselves do not matter
+    is_unwind_safe::<Sender<std::cell::Cell<usize>>>();
+    is_unwind_safe::<Receiver<std::cell::Cell<usize>>>();
+    #[cfg(feature = "async")]
+    {
+        is_unwind_safe::<kanal::AsyncSender<std::cell::Cell<usize>>>();
+        is_unwind_safe::<kanal::AsyncReceiver<std::cell::Cell<usize>>>();
+    }
+
+    // the channel works after a panic that unwinds through its users
+    let (s, r) = bounded::<usize>(1);
+    let caught = catch_unwind(|| {
+        s.send(1).unwrap();
+        // the receiver is alive, unwrapping the timeout error panics
+        s.try_send(2).unwrap();
+    });
+    assert!(caught.is_err());
+    assert_eq!(r.recv(), Ok(1));
+    s.send(3).unwrap();
+    assert_eq!(r.recv(), Ok(3));
+}

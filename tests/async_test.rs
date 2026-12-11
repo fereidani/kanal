@@ -559,6 +559,37 @@ mod asyncs {
     }
 
     #[tokio::test]
+    async fn iter_stays_fused_after_requeue() {
+        let (s, r) = new::<usize>(Some(0));
+        let mut fut = Box::pin(r.recv());
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // delivered directly into the registered future
+        s.send(1).await.unwrap();
+        drop(s);
+        let sync_r = r.clone_sync();
+        let mut iter = sync_r.iter();
+        // no sender and nothing in the queue
+        assert_eq!(iter.next(), None);
+        // the cancelled future puts its message back to the queue
+        drop(fut);
+        assert_eq!(r.len(), 1);
+        assert_eq!(iter.next(), None);
+        assert_eq!(sync_r.recv(), Ok(1));
+    }
+
+    #[test]
+    fn same_channel_async() {
+        let (s, r) = new::<usize>(Some(1));
+        let (s2, r2) = new::<usize>(Some(1));
+        assert!(s.same_channel(&s.clone()));
+        assert!(r.same_channel(&r.clone()));
+        assert!(s.same_channel(s.clone_sync().as_async()));
+        assert!(r.as_sync().same_channel(&r.clone_sync()));
+        assert!(!s.same_channel(&s2));
+        assert!(!r.same_channel(&r2));
+    }
+
+    #[tokio::test]
     async fn recv_future_drop_requeue_keeps_full_channel_full() {
         let (s, r) = new::<usize>(Some(1));
         let mut fut = Box::pin(r.recv());
