@@ -73,6 +73,12 @@ impl<T> Internal<T> {
         unsafe { (*self.internal).1 }
     }
 
+    /// Returns whether both handles point to the same channel.
+    #[inline(always)]
+    pub(crate) fn same_channel(&self, other: &Internal<T>) -> bool {
+        core::ptr::eq(self.internal, other.internal)
+    }
+
     #[inline(always)]
     pub(crate) fn clone_recv(&self) -> Internal<T> {
         acquire_internal(self).inc_ref_count(false);

@@ -285,6 +285,22 @@ macro_rules! shared_impl {
             internal.send_count == 0 && internal.recv_count == 0
         }
 
+        /// Returns whether both instances belong to the same channel.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// let (s, _r) = kanal::unbounded::<u64>();
+        /// let s2 = s.clone();
+        /// assert!(s.same_channel(&s2));
+        ///
+        /// let (s3, _r3) = kanal::unbounded::<u64>();
+        /// assert!(!s.same_channel(&s3));
+        /// ```
+        pub fn same_channel(&self, other: &Self) -> bool {
+            self.internal.same_channel(&other.internal)
+        }
+
         /// Discards all messages currently available on the receive side.
         ///
         /// This removes every value from the channel queue and also accepts
