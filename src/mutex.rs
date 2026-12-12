@@ -60,20 +60,32 @@ unsafe impl RawMutex for RawMutexLock {
     const INIT: RawMutexLock = RawMutexLock {
         locked: AtomicBool::new(false),
     };
-    type GuardMarker = GuardSend;
+    // The lock keeps no state for an acquisition, and its guard can be
+    // sent to another thread and unlocked there.
+    type Guard = GuardSend;
     #[inline(always)]
-    fn lock(&self) {
-        RawMutexLock::lock(self)
+    fn lock(&self) -> GuardSend {
+        RawMutexLock::lock(self);
+        GuardSend::new()
     }
 
     #[inline(always)]
-    fn try_lock(&self) -> bool {
-        RawMutexLock::try_lock(self)
+    fn try_lock(&self) -> Option<GuardSend> {
+        if RawMutexLock::try_lock(self) {
+            Some(GuardSend::new())
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
-    unsafe fn unlock(&self) {
+    unsafe fn unlock(&self, _guard: GuardSend) {
         RawMutexLock::unlock(self)
+    }
+
+    #[inline(always)]
+    fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
     }
 }
 #[cfg(not(loom))]
