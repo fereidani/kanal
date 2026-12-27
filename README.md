@@ -138,3 +138,7 @@ Date: Mar 19, 2025
 #### Why does async outperform sync in some tests?
 
 In certain tests, asynchronous communication may exhibit superior performance compared to synchronous communication. This can be attributed to the context-switching performance of libraries such as tokio, which, similar to Golang, utilize context-switching within the same thread to switch to the next coroutine when a message is ready on a channel. This approach is more efficient than communicating between separate threads. This same principle applies to asynchronous network applications, which generally exhibit better performance compared to synchronous implementations. As the channel size increases, one may observe improved performance in synchronous benchmarks, as the sending threads are able to push data directly to the channel queue without requiring awaiting blocking/suspending signals from receiving threads.
+
+## Contributing
+
+Before contributing, please read my [contribution rules](https://github.com/fereidani/contribution-rules).
