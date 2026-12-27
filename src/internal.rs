@@ -19,11 +19,10 @@ use cacheguard::CacheGuard;
 use loom::sync::{Mutex, MutexGuard};
 
 pub(crate) struct Internal<T> {
-    // The cache guard to keep internal pointer in cache, it works with both
-    // std mutex and mutex.rs
-    _guard: CacheGuard<()>,
-    /// The internal channel object
-    internal: *mut (Mutex<ChannelInternal<T>>, usize),
+    // Store the channel pointer and immutable capacity together inside one
+    // cache-line-padded handle so each endpoint reads capacity locally without
+    // touching the shared channel allocation before acquiring the lock.
+    inner: CacheGuard<(*mut Mutex<ChannelInternal<T>>, usize)>,
 }
 
 impl<T> Debug for Internal<T> {
@@ -48,7 +47,7 @@ impl<T> RefUnwindSafe for Internal<T> {}
 impl<T> Internal<T> {
     #[inline(always)]
     pub(crate) unsafe fn drop(&self) {
-        let _ = Box::from_raw(self.internal);
+        let _ = Box::from_raw(self.inner.0);
     }
     /// Returns a channel internal whose queue opens with room for
     /// `initial_capacity` messages and holds at most `capacity` of them.
@@ -70,30 +69,29 @@ impl<T> Internal<T> {
         };
 
         Internal {
-            _guard: CacheGuard::new(()),
-            internal: Box::into_raw(Box::new((Mutex::new(ret), capacity))),
+            inner: CacheGuard::new((
+                Box::into_raw(Box::new(Mutex::new(ret))),
+                capacity,
+            )),
         }
     }
 
     #[inline(always)]
     pub(crate) fn capacity(&self) -> usize {
-        // SAFETY: capacity is stored alongside the internal mutex as a read
-        // only data
-        unsafe { (*self.internal).1 }
+        self.inner.1
     }
 
     /// Returns whether both handles point to the same channel.
     #[inline(always)]
     pub(crate) fn same_channel(&self, other: &Internal<T>) -> bool {
-        core::ptr::eq(self.internal, other.internal)
+        core::ptr::eq(self.inner.0, other.inner.0)
     }
 
     #[inline(always)]
     pub(crate) fn clone_recv(&self) -> Internal<T> {
         acquire_internal(self).inc_ref_count(false);
         Internal {
-            _guard: CacheGuard::new(()),
-            internal: self.internal,
+            inner: CacheGuard::new(*self.inner),
         }
     }
 
@@ -114,8 +112,7 @@ impl<T> Internal<T> {
     pub(crate) fn clone_send(&self) -> Internal<T> {
         acquire_internal(self).inc_ref_count(true);
         Internal {
-            _guard: CacheGuard::new(()),
-            internal: self.internal,
+            inner: CacheGuard::new(*self.inner),
         }
     }
 
@@ -135,8 +132,7 @@ impl<T> Internal<T> {
     #[inline(always)]
     pub(crate) fn clone_unchecked(&self) -> Internal<T> {
         Internal {
-            _guard: CacheGuard::new(()),
-            internal: self.internal,
+            inner: CacheGuard::new(*self.inner),
         }
     }
 }
@@ -144,7 +140,7 @@ impl<T> Internal<T> {
 impl<T> core::ops::Deref for Internal<T> {
     type Target = Mutex<ChannelInternal<T>>;
     fn deref(&self) -> &Self::Target {
-        unsafe { &(*self.internal).0 }
+        unsafe { &*self.inner.0 }
     }
 }
 

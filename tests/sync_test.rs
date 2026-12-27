@@ -1187,3 +1187,69 @@ fn channel_is_unwind_safe() {
     s.send(3).unwrap();
     assert_eq!(r.recv(), Ok(3));
 }
+
+#[test]
+fn timeout_and_starvation_drop_accounting_stress() {
+    for cap in [0usize, 1usize] {
+        let (s, r) = bounded::<DropTester>(cap);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let sent_ok = Arc::new(AtomicUsize::new(0));
+        let recv_ok = Arc::new(AtomicUsize::new(0));
+        let per_sender = 300usize;
+        let n_senders = 4usize;
+
+        let mut handles = Vec::new();
+        for tid in 0..n_senders {
+            let s = s.clone();
+            let drops = drops.clone();
+            let sent_ok = sent_ok.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..per_sender {
+                    let msg =
+                        DropTester::new(drops.clone(), tid * 1000 + i + 1);
+                    match s.send_timeout(
+                        msg,
+                        Duration::from_micros(((i % 5) as u64) * 15),
+                    ) {
+                        Ok(()) => {
+                            sent_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(SendTimeoutError::Timeout(returned)) => {
+                            drop(returned);
+                        }
+                        Err(SendTimeoutError::Closed(returned)) => {
+                            drop(returned);
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        drop(s);
+
+        for _ in 0..2 {
+            let r = r.clone();
+            let recv_ok = recv_ok.clone();
+            handles.push(thread::spawn(move || loop {
+                match r.recv_timeout(Duration::from_micros(30)) {
+                    Ok(v) => {
+                        recv_ok.fetch_add(1, Ordering::Relaxed);
+                        drop(v);
+                    }
+                    Err(kanal::ReceiveErrorTimeout::Timeout) => {}
+                    Err(kanal::ReceiveErrorTimeout::Closed) => break,
+                }
+            }));
+        }
+        drop(r);
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            sent_ok.load(Ordering::Relaxed),
+            recv_ok.load(Ordering::Relaxed)
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), n_senders * per_sender);
+    }
+}

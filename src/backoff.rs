@@ -12,8 +12,9 @@
 /// take part in the modeled executions.
 #[cfg(not(loom))]
 use core::{
+    cell::Cell,
     num::NonZeroUsize,
-    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
     time::Duration,
 };
 #[cfg(not(loom))]
@@ -72,21 +73,46 @@ pub fn spin_rand() {
     spin_wait((random_u7() as usize).wrapping_add(OFFSET));
 }
 
-/// Generates a 7-bit pseudo-random number using an atomic fetch-and-add
-/// operation and a linear congruential generator (LCG)-like algorithm.
-/// This generator is only suited for the special use-case of yield_now(), and
-/// not recommended for use anywhere else.
+/// Initializes a non-zero per-thread seed once from a process-wide counter.
+#[cfg(not(loom))]
+#[cold]
+fn init_thread_seed() -> u32 {
+    static NEXT_SEED: AtomicU32 = AtomicU32::new(1);
+    let mut s = NEXT_SEED.fetch_add(1, Ordering::Relaxed);
+    // SplitMix32 finalizer so concurrent threads start with dispersed states.
+    s = s.wrapping_add(0x9E37_79B9);
+    s = (s ^ (s >> 16)).wrapping_mul(0x85EB_CA6B);
+    s = (s ^ (s >> 13)).wrapping_mul(0xC2B2_AE35);
+    s ^= s >> 16;
+    if s == 0 {
+        0x6D2B_79F5
+    } else {
+        s
+    }
+}
+
+/// Generates a 7-bit pseudo-random number using a thread-local xorshift32
+/// generator. Keeping the RNG state per thread avoids bouncing a shared cache
+/// line across cores during contended backoff spinning.
 #[cfg(not(loom))]
 #[allow(dead_code)]
 #[inline(always)]
 fn random_u7() -> u8 {
-    static SEED: AtomicU8 = AtomicU8::new(13);
-    const MULTIPLIER: u8 = 113;
-    // Increment the seed atomically. Relaxed ordering is enough as we only need
-    // an atomic operation on the SEED itself.
-    let seed = SEED.fetch_add(1, Ordering::Relaxed);
-    // Use a LCG-like algorithm to generate a random number from the seed.
-    seed.wrapping_mul(MULTIPLIER) & 0x7F
+    thread_local! {
+        static STATE: Cell<u32> = const { Cell::new(0) };
+    }
+    STATE.with(|cell| {
+        let mut x = cell.get();
+        if unlikely(x == 0) {
+            x = init_thread_seed();
+        }
+        // xorshift32 (period 2^32 - 1); never reaches 0 from a non-zero state.
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        cell.set(x);
+        (x >> 25) as u8
+    })
 }
 
 /// Retrieves the available degree of parallelism.
@@ -164,6 +190,7 @@ pub fn spin_cond<F: Fn() -> bool>(cond: F) {
     }
 
     // Longer spinning and yielding phase
+    let mut sleep_ns: u64 = 1 << 16;
     loop {
         for _ in 0..SPIN_YIELD {
             spin_rand();
@@ -190,8 +217,11 @@ pub fn spin_cond<F: Fn() -> bool>(cond: F) {
         if spins < (1 << 30) {
             spins <<= 1;
         }
-        // Backoff about 1ms
-        sleep(Duration::from_nanos(1 << 20));
+        // Gradual sleep backoff up to ~1ms
+        sleep(Duration::from_nanos(sleep_ns));
+        if sleep_ns < (1 << 20) {
+            sleep_ns <<= 1;
+        }
     }
 }
 
@@ -202,5 +232,50 @@ pub fn spin_cond<F: Fn() -> bool>(cond: F) {
 pub fn spin_cond<F: Fn() -> bool>(cond: F) {
     while !cond() {
         crate::primitives::yield_now();
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::{random_u7, spin_cond};
+
+    #[test]
+    fn random_u7_range_and_per_thread_dispersion() {
+        let sequences: Vec<Vec<u8>> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..64)
+                        .map(|_| {
+                            let v = random_u7();
+                            assert!(v < 128);
+                            v
+                        })
+                        .collect()
+                })
+                .join()
+                .unwrap()
+            })
+            .collect();
+        for seq in &sequences {
+            assert!(seq.iter().any(|&v| v != seq[0]));
+        }
+        assert_ne!(sequences[0], sequences[1]);
+        assert_ne!(sequences[1], sequences[2]);
+    }
+
+    #[test]
+    fn spin_cond_exits_after_delayed_signal() {
+        let ready = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(2));
+                ready.store(true, Ordering::Release);
+            });
+            spin_cond(|| ready.load(Ordering::Acquire));
+        });
+        assert!(ready.load(Ordering::Acquire));
     }
 }

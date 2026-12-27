@@ -1,8 +1,8 @@
-use core::mem::ManuallyDrop;
+use core::mem::MaybeUninit;
 #[cfg(not(loom))]
 use core::time::Duration;
 #[cfg(feature = "async")]
-use core::{fmt::Debug, mem::MaybeUninit, task::Waker};
+use core::{fmt::Debug, task::Waker};
 use std::time::Instant;
 
 #[cfg(not(loom))]
@@ -178,22 +178,27 @@ impl<T> DynamicSignal<T> {
     }
 }
 
-pub(crate) struct SyncSignal<T> {
-    state: CacheGuard<AtomicUsize>,
-    ptr: KanalPtr<T>, //data: UnsafeCell<MaybeUninit<T>>,
-    thread: UnsafeCell<ManuallyDrop<Thread>>,
+struct SyncSignalInner<T> {
+    state: AtomicUsize,
+    ptr: KanalPtr<T>,
+    thread: UnsafeCell<MaybeUninit<Thread>>,
     _pinned: core::marker::PhantomPinned,
 }
+
+// Keep state, ptr, and thread together in one cache line so a rendezvous
+// handoff transfers a single line between cores, while CacheGuard isolates
+// the signal from neighboring variables on the waiter's stack.
+pub(crate) struct SyncSignal<T>(CacheGuard<SyncSignalInner<T>>);
 
 impl<T> SyncSignal<T> {
     #[inline(always)]
     pub(crate) fn new(ptr: KanalPtr<T>) -> Self {
-        Self {
-            state: CacheGuard::new(AtomicUsize::new(LOCKED)),
+        Self(CacheGuard::new(SyncSignalInner {
+            state: AtomicUsize::new(LOCKED),
             ptr,
-            thread: UnsafeCell::new(ManuallyDrop::new(current_thread())),
+            thread: UnsafeCell::new(MaybeUninit::uninit()),
             _pinned: core::marker::PhantomPinned,
-        }
+        }))
     }
     pub(crate) fn dynamic_ptr(&self) -> DynamicSignal<T> {
         DynamicSignal::new_sync(self as *const SyncSignal<T>)
@@ -202,66 +207,105 @@ impl<T> SyncSignal<T> {
     pub(crate) fn as_tagged_ptr(&self) -> *const () {
         self as *const Self as *const ()
     }
+    #[cold]
+    #[inline(never)]
+    unsafe fn complete_starvation(
+        this: *const Self,
+        final_state: usize,
+    ) -> Thread {
+        let inner = &(*this).0;
+        let thread = inner
+            .thread
+            .with_mut(|t| unsafe { (*t).assume_init_read() });
+        inner.state.store(final_state, Ordering::Release);
+        thread
+    }
     #[inline(always)]
     pub(crate) unsafe fn write_data(this: *const Self, data: T) {
-        let thread = (*this)
-            .thread
-            .with_mut(|t| unsafe { ManuallyDrop::take(&mut *t) });
+        let inner = &(*this).0;
         unsafe {
-            (*this).ptr.write(data);
+            inner.ptr.write(data);
         }
         if unlikely(
-            (*this).state.swap(UNLOCKED, Ordering::AcqRel) == LOCKED_STARVATION,
+            inner
+                .state
+                .compare_exchange(
+                    LOCKED,
+                    UNLOCKED,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                )
+                .is_err(),
         ) {
-            thread.unpark();
+            unsafe { Self::complete_starvation(this, UNLOCKED) }.unpark();
         }
     }
     #[inline(always)]
     pub(crate) unsafe fn read_data_deferred(
         this: *const Self,
     ) -> (T, DeferredNotify) {
-        let thread = (*this)
-            .thread
-            .with_mut(|t| unsafe { ManuallyDrop::take(&mut *t) });
-        let r = (*this).ptr.read();
+        let inner = &(*this).0;
+        let r = inner.ptr.read();
         if unlikely(
-            (*this).state.swap(UNLOCKED, Ordering::AcqRel) == LOCKED_STARVATION,
+            inner
+                .state
+                .compare_exchange(
+                    LOCKED,
+                    UNLOCKED,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                )
+                .is_err(),
         ) {
+            let thread = unsafe { Self::complete_starvation(this, UNLOCKED) };
             (r, DeferredNotify::Unpark(thread))
         } else {
             (r, DeferredNotify::None)
         }
     }
     pub(crate) fn is_terminated(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TERMINATED
+        self.0.state.load(Ordering::Acquire) == TERMINATED
     }
     pub(crate) unsafe fn assume_init(&self) -> T {
-        self.ptr.read()
+        self.0.ptr.read()
     }
     pub(crate) unsafe fn terminate(this: *const Self) {
-        let thread = (*this)
-            .thread
-            .with_mut(|t| unsafe { ManuallyDrop::take(&mut *t) });
+        let inner = &(*this).0;
         if unlikely(
-            (*this).state.swap(TERMINATED, Ordering::AcqRel)
-                == LOCKED_STARVATION,
+            inner
+                .state
+                .compare_exchange(
+                    LOCKED,
+                    TERMINATED,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                )
+                .is_err(),
         ) {
-            thread.unpark();
+            unsafe { Self::complete_starvation(this, TERMINATED) }.unpark();
         }
     }
     pub(crate) unsafe fn cancel(this: *const Self) {
-        let _ = (*this)
-            .thread
-            .with_mut(|t| unsafe { ManuallyDrop::take(&mut *t) });
+        let inner = &(*this).0;
+        if inner.state.load(Ordering::Relaxed) == LOCKED_STARVATION {
+            inner
+                .thread
+                .with_mut(|t| unsafe { (*t).assume_init_drop() });
+        }
     }
     #[cfg(not(loom))]
     #[inline(always)]
     pub(crate) fn wait(&self) -> bool {
-        let v = self.state.load(Ordering::Relaxed);
+        let v = self.0.state.load(Ordering::Relaxed);
         if likely(v > LOCKED_STARVATION) {
             fence(Ordering::Acquire);
             return v == UNLOCKED;
         }
+        self.wait_slow()
+    }
+    #[cfg(not(loom))]
+    #[inline(never)]
+    fn wait_slow(&self) -> bool {
         let now = Instant::now();
         let spin_timeout =
             now.checked_add(Duration::from_micros(25)).unwrap_or(now);
@@ -269,7 +313,7 @@ impl<T> SyncSignal<T> {
         for _ in 0..4 {
             for _ in 0..64 {
                 backoff::yield_os();
-                let v = self.state.load(Ordering::Relaxed);
+                let v = self.0.state.load(Ordering::Relaxed);
                 if likely(v > LOCKED_STARVATION) {
                     fence(Ordering::Acquire);
                     return v == UNLOCKED;
@@ -279,29 +323,42 @@ impl<T> SyncSignal<T> {
                 break;
             }
         }
-        match self.state.compare_exchange(
-            LOCKED,
-            LOCKED_STARVATION,
-            Ordering::Release,
-            Ordering::Acquire,
-        ) {
-            // The signal is already in the starvation state when this wait
-            // follows an expired `wait_timeout` whose signal could not be
-            // cancelled: a counterpart detached it from the waitlist and is
-            // committed to completing it, reading or writing the owner's
-            // stack on the way. Returning before it finishes would hand
-            // that stack memory back while it is still in use, so park
-            // until the counterpart is done; it observes the starvation
-            // state and unparks this thread.
-            Ok(_) | Err(LOCKED_STARVATION) => loop {
-                park();
-                let v = self.state.load(Ordering::Relaxed);
-                if likely(v > LOCKED_STARVATION) {
-                    fence(Ordering::Acquire);
-                    return v == UNLOCKED;
-                }
-            },
-            Err(v) => v == UNLOCKED,
+        let v = self.0.state.load(Ordering::Relaxed);
+        if likely(v > LOCKED_STARVATION) {
+            fence(Ordering::Acquire);
+            return v == UNLOCKED;
+        }
+        // The signal is already in the starvation state when this wait
+        // follows an expired `wait_timeout` whose signal could not be
+        // cancelled: a counterpart detached it from the waitlist and is
+        // committed to completing it, reading or writing the owner's
+        // stack on the way. Returning before it finishes would hand
+        // that stack memory back while it is still in use, so park
+        // until the counterpart is done; it observes the starvation
+        // state and unparks this thread.
+        if v == LOCKED {
+            self.0
+                .thread
+                .with_mut(|t| unsafe { (*t).write(current_thread()) });
+            if let Err(v) = self.0.state.compare_exchange(
+                LOCKED,
+                LOCKED_STARVATION,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                self.0
+                    .thread
+                    .with_mut(|t| unsafe { (*t).assume_init_drop() });
+                return v == UNLOCKED;
+            }
+        }
+        loop {
+            park();
+            let v = self.0.state.load(Ordering::Relaxed);
+            if likely(v > LOCKED_STARVATION) {
+                fence(Ordering::Acquire);
+                return v == UNLOCKED;
+            }
         }
     }
     /// Loom variant of [`Self::wait`]: skips the timed spinning phase (loom
@@ -310,57 +367,71 @@ impl<T> SyncSignal<T> {
     /// can meaningfully verify.
     #[cfg(loom)]
     pub(crate) fn wait(&self) -> bool {
-        let v = self.state.load(Ordering::Relaxed);
+        let v = self.0.state.load(Ordering::Relaxed);
         if v > LOCKED_STARVATION {
             fence(Ordering::Acquire);
             return v == UNLOCKED;
         }
-        match self.state.compare_exchange(
-            LOCKED,
-            LOCKED_STARVATION,
-            Ordering::Release,
-            Ordering::Acquire,
-        ) {
-            // see the non-loom variant for why an already starving signal
-            // must keep waiting
-            Ok(_) | Err(LOCKED_STARVATION) => loop {
-                park();
-                let v = self.state.load(Ordering::Relaxed);
-                if v > LOCKED_STARVATION {
-                    fence(Ordering::Acquire);
-                    return v == UNLOCKED;
-                }
-            },
-            Err(v) => v == UNLOCKED,
+        if v == LOCKED {
+            self.0
+                .thread
+                .with_mut(|t| unsafe { (*t).write(current_thread()) });
+            if let Err(v) = self.0.state.compare_exchange(
+                LOCKED,
+                LOCKED_STARVATION,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                self.0
+                    .thread
+                    .with_mut(|t| unsafe { (*t).assume_init_drop() });
+                return v == UNLOCKED;
+            }
+        }
+        loop {
+            park();
+            let v = self.0.state.load(Ordering::Relaxed);
+            if v > LOCKED_STARVATION {
+                fence(Ordering::Acquire);
+                return v == UNLOCKED;
+            }
         }
     }
     /// Waits for the signal event in sync mode with a timeout
     #[cfg(not(loom))]
     pub(crate) fn wait_timeout(&self, until: Instant) -> bool {
-        let v = self.state.load(Ordering::Relaxed);
+        let v = self.0.state.load(Ordering::Relaxed);
         if likely(v > LOCKED_STARVATION) {
             fence(Ordering::Acquire);
             return v == UNLOCKED;
         }
-        match self.state.compare_exchange(
+        self.0
+            .thread
+            .with_mut(|t| unsafe { (*t).write(current_thread()) });
+        match self.0.state.compare_exchange(
             LOCKED,
             LOCKED_STARVATION,
             Ordering::Release,
             Ordering::Acquire,
         ) {
             Ok(_) => loop {
-                let v = self.state.load(Ordering::Relaxed);
+                let v = self.0.state.load(Ordering::Relaxed);
                 if likely(v > LOCKED_STARVATION) {
                     fence(Ordering::Acquire);
                     return v == UNLOCKED;
                 }
                 let now = Instant::now();
                 if now >= until {
-                    return self.state.load(Ordering::Acquire) == UNLOCKED;
+                    return self.0.state.load(Ordering::Acquire) == UNLOCKED;
                 }
                 park_timeout(until - now);
             },
-            Err(v) => v == UNLOCKED,
+            Err(v) => {
+                self.0
+                    .thread
+                    .with_mut(|t| unsafe { (*t).assume_init_drop() });
+                v == UNLOCKED
+            }
         }
     }
     /// Loom variant of [`Self::wait_timeout`]: loom does not model time, so
@@ -671,5 +742,87 @@ mod tests {
         });
         // SAFETY: wait() reported a successful delivery
         assert_eq!(unsafe { slot.assume_init() }, [7; 4]);
+    }
+
+    #[test]
+    fn lazy_thread_starvation_send_and_recv_unpark() {
+        // Receiver parks into LOCKED_STARVATION; sender completes via write_data
+        let mut recv_slot = MaybeUninit::<[usize; 4]>::uninit();
+        let recv_sig = pin!(SyncSignal::new(KanalPtr::new_write_address_ptr(
+            recv_slot.as_mut_ptr()
+        )));
+        let detached_recv = Detached(recv_sig.dynamic_ptr());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let detached_recv = detached_recv;
+                std::thread::sleep(Duration::from_millis(20));
+                unsafe { detached_recv.0.send([11, 22, 33, 44]) }
+            });
+            assert!(recv_sig.wait());
+        });
+        assert_eq!(unsafe { recv_slot.assume_init() }, [11, 22, 33, 44]);
+
+        // Sender parks into LOCKED_STARVATION; receiver completes via read_data_deferred
+        let mut send_slot = MaybeUninit::new([55usize, 66, 77, 88]);
+        let send_sig =
+            pin!(SyncSignal::new(KanalPtr::new_from(send_slot.as_mut_ptr())));
+        let detached_send = Detached(send_sig.dynamic_ptr());
+        let received = std::thread::scope(|scope| {
+            let h = scope.spawn(move || {
+                let detached_send = detached_send;
+                std::thread::sleep(Duration::from_millis(20));
+                unsafe { detached_send.0.recv() }
+            });
+            assert!(send_sig.wait());
+            h.join().unwrap()
+        });
+        assert_eq!(received, [55, 66, 77, 88]);
+    }
+
+    #[test]
+    fn lazy_thread_starvation_terminate_unparks() {
+        let mut slot = MaybeUninit::<usize>::uninit();
+        let sig = pin!(SyncSignal::new(KanalPtr::new_write_address_ptr(
+            slot.as_mut_ptr()
+        )));
+        let counterpart = Detached(sig.dynamic_ptr());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let counterpart = counterpart;
+                std::thread::sleep(Duration::from_millis(20));
+                unsafe { counterpart.0.terminate() }
+            });
+            assert!(!sig.wait());
+        });
+        assert!(sig.is_terminated());
+    }
+
+    #[test]
+    fn lazy_thread_timeout_cancel_and_precompleted_wait_timeout() {
+        // Expired wait_timeout followed by cancel drops the lazily stored Thread.
+        let mut slot = MaybeUninit::<usize>::uninit();
+        let sig = pin!(SyncSignal::new(KanalPtr::new_write_address_ptr(
+            slot.as_mut_ptr()
+        )));
+        assert!(!sig.wait_timeout(Instant::now()));
+        assert!(!sig.is_terminated());
+        unsafe { sig.dynamic_ptr().cancel() };
+
+        // Counterpart completes before wait_timeout parks (fast-path already UNLOCKED).
+        let mut slot2 = MaybeUninit::<usize>::uninit();
+        let sig2 = pin!(SyncSignal::new(KanalPtr::new_write_address_ptr(
+            slot2.as_mut_ptr()
+        )));
+        unsafe { sig2.dynamic_ptr().send(99) };
+        assert!(sig2.wait_timeout(Instant::now() + Duration::from_secs(1)));
+        assert_eq!(unsafe { sig2.assume_init() }, 99);
+    }
+
+    #[test]
+    fn sync_signal_fits_single_cache_guard() {
+        assert_eq!(
+            core::mem::size_of::<SyncSignal<usize>>(),
+            core::mem::size_of::<cacheguard::CacheGuard<usize>>()
+        );
     }
 }
